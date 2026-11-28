@@ -1,0 +1,414 @@
+diff --git a/gcc/explow.cc b/gcc/explow.cc
+index 05a7b5188b81..b7bf4a2083a0 100644
+--- a/gcc/explow.cc
++++ b/gcc/explow.cc
+@@ -1125,7 +1125,7 @@ round_push (rtx size)
+   size = expand_binop (Pmode, add_optab, size, alignm1_rtx,
+ 		       NULL_RTX, 1, OPTAB_LIB_WIDEN);
+   size = expand_divmod (0, TRUNC_DIV_EXPR, Pmode, size, align_rtx,
+-			NULL_RTX, 1);
++			NULL_RTX, 1, -1, OPTAB_LIB_WIDEN);
+   size = expand_mult (Pmode, size, align_rtx, NULL_RTX, 1);
+ 
+   return size;
+@@ -1296,7 +1296,7 @@ align_dynamic_address (rtx target, unsigned required_align)
+   target = expand_divmod (0, TRUNC_DIV_EXPR, Pmode, target,
+ 			  gen_int_mode (required_align / BITS_PER_UNIT,
+ 					Pmode),
+-			  NULL_RTX, 1);
++			  NULL_RTX, 1, -1, OPTAB_LIB_WIDEN);
+   target = expand_mult (Pmode, target,
+ 			gen_int_mode (required_align / BITS_PER_UNIT,
+ 				      Pmode),
+diff --git a/gcc/expmed.cc b/gcc/expmed.cc
+index 2ebfe51d1636..b68b02cc608f 100644
+--- a/gcc/expmed.cc
++++ b/gcc/expmed.cc
+@@ -3963,6 +3963,15 @@ expand_widening_mult (machine_mode mode, rtx op0, rtx op1, rtx target,
+ 		       unsignedp, OPTAB_LIB_WIDEN);
+ }
+ 
++/* For any x satisfying 0 <= x < 2^PRECISION, this function picks
++   integers M and K satisfying
++
++   floor (x / D)  =  floor ((x * M) / 2^K)
++
++   so an unsigned divide by the constant D can be replaced by one
++   multiply and one right shift.  K is internal, recovered from the outputs as
++   K = N + (*POST_SHIFT_PTR).  */
++
+ /* Choose a minimal N + 1 bit approximation to 2**K / D that can be used to
+    replace division by D, put the least significant N bits of the result in
+    *MULTIPLIER_PTR, the value K - N in *POST_SHIFT_PTR, and return the most
+@@ -4474,6 +4483,20 @@ expand_sdiv_pow2 (scalar_int_mode mode, rtx op0, HOST_WIDE_INT d)
+   return expand_shift (RSHIFT_EXPR, mode, temp, logd, NULL_RTX, 0);
+ }
+ 
++/* Return the precision to pass to choose_multiplier.  When DIVIDEND_PREC
++   is non-negative, use it as the value-range-derived precision, raised
++   to at least LGUP since choose_multiplier asserts lgup <= precision.
++   When -1, the value range was not used; return DEFAULT_PREC.  By
++   construction in the caller, DIVIDEND_PREC never exceeds DEFAULT_PREC.  */
++
++static inline int
++adjusted_dividend_prec (int dividend_prec, int default_prec, int lgup)
++{
++  if (dividend_prec >= 0)
++    return dividend_prec < lgup ? lgup : dividend_prec;
++  return default_prec;
++}
++
+ /* Emit the code to divide OP0 by OP1, putting the result in TARGET
+    if that is convenient, and returning where the result is.
+    You may request either the quotient or the remainder as the result;
+diff --git a/gcc/expmed.h b/gcc/expmed.h
+index b4b44bba1d77..e810bfc5a026 100644
+--- a/gcc/expmed.h
++++ b/gcc/expmed.h
+@@ -713,7 +713,7 @@ extern rtx maybe_expand_shift (enum tree_code, machine_mode, rtx, int, rtx,
+ 			       int);
+ #ifdef GCC_OPTABS_H
+ extern rtx expand_divmod (int, enum tree_code, machine_mode, rtx, rtx,
+-			  rtx, int, enum optab_methods = OPTAB_LIB_WIDEN);
++			  rtx, int, int, enum optab_methods);
+ #endif
+ #endif
+ 
+diff --git a/gcc/expr.cc b/gcc/expr.cc
+index 2148c03194b8..a8941c1d7369 100644
+--- a/gcc/expr.cc
++++ b/gcc/expr.cc
+@@ -8876,16 +8876,17 @@ force_operand (rtx value, rtx target)
+ 	    return expand_divmod (0,
+ 				  FLOAT_MODE_P (GET_MODE (value))
+ 				  ? RDIV_EXPR : TRUNC_DIV_EXPR,
+-				  GET_MODE (value), op1, op2, target, 0);
++				  GET_MODE (value), op1, op2, target, 0, -1,
++				  OPTAB_LIB_WIDEN);
+ 	case MOD:
+ 	  return expand_divmod (1, TRUNC_MOD_EXPR, GET_MODE (value), op1, op2,
+-				target, 0);
++				target, 0, -1, OPTAB_LIB_WIDEN);
+ 	case UDIV:
+ 	  return expand_divmod (0, TRUNC_DIV_EXPR, GET_MODE (value), op1, op2,
+-				target, 1);
++				target, 1, -1, OPTAB_LIB_WIDEN);
+ 	case UMOD:
+ 	  return expand_divmod (1, TRUNC_MOD_EXPR, GET_MODE (value), op1, op2,
+-				target, 1);
++				target, 1, -1, OPTAB_LIB_WIDEN);
+ 	case ASHIFTRT:
+ 	  return expand_simple_binop (GET_MODE (value), code, op1, op2,
+ 				      target, 0, OPTAB_LIB_WIDEN);
+@@ -9853,6 +9854,35 @@ near_pow2_divisor_range_p (tree op, wide_int &lower)
+ 	  && (wi::popcount (lower) == 1 || wi::popcount (upper) == 1));
+ }
+ 
++/* Determine the value range of OP at the current statement.
++   Returns true if range is known, stores bounds in MIN_VAL and MAX_VAL.  */
++
++static bool
++determine_value_range (tree op, wide_int *min_val, wide_int *max_val)
++{
++  if (!currently_expanding_gimple_stmt)
++    return false;
++
++  if (TREE_CODE (op) != SSA_NAME)
++    return false;
++
++  tree type = TREE_TYPE (op);
++  if (!INTEGRAL_TYPE_P (type))
++    return false;
++
++  int_range_max r;
++  if (!get_range_query (cfun)->range_of_expr (r, op,
++					      currently_expanding_gimple_stmt))
++    return false;
++
++  if (r.undefined_p () || r.varying_p ())
++    return false;
++
++  *min_val = r.lower_bound ();
++  *max_val = r.upper_bound ();
++  return true;
++}
++
+ /* Helper function of expand_expr_2, expand a division or modulo.
+    op0 and op1 should be already expanded treeop0 and treeop1, using
+    expand_operands.  */
+@@ -9886,9 +9916,9 @@ expand_expr_divmod (tree_code code, machine_mode mode, tree treeop0,
+       do_pending_stack_adjust ();
+       start_sequence ();
+       rtx q_lower = expand_divmod (0, TRUNC_DIV_EXPR, mode, op0, op_lower,
+-				   NULL_RTX, unsignedp);
++				   NULL_RTX, unsignedp, -1, OPTAB_LIB_WIDEN);
+       rtx q_upper = expand_divmod (0, TRUNC_DIV_EXPR, mode, op0, op_upper,
+-				   NULL_RTX, unsignedp);
++				   NULL_RTX, unsignedp, -1, OPTAB_LIB_WIDEN);
+       rtx split_ret
+ 	= emit_conditional_move (target, { EQ, op1, op_lower, int_mode },
+ 				 q_lower, q_upper, int_mode, unsignedp);
+@@ -9904,6 +9934,34 @@ expand_expr_divmod (tree_code code, machine_mode mode, tree treeop0,
+ 	}
+     }
+ 
++  /* Calculate dividend precision from value range if available.  */
++  int dividend_prec = -1;
++
++  if (SCALAR_INT_MODE_P (mode)
++      && optimize >= 2
++      && TREE_CODE (treeop1) == INTEGER_CST)
++    {
++      wide_int min_val, max_val;
++      if (determine_value_range (treeop0, &min_val, &max_val))
++	{
++	  if (unsignedp || wi::ges_p (min_val, 0))
++	    {
++	      /* Unsigned or known non-negative: precision from upper bound.  */
++	      dividend_prec = wi::min_precision (max_val, UNSIGNED);
++	    }
++	  else
++	    {
++	      /* Signed with possible negative values.  Take the unsigned
++		 precision of the larger of -(min + 1) and max (or just
++		 -(min + 1) when max < 0, since -(min + 1) dominates then).  */
++	      wide_int neg_side = -(min_val + 1);
++	      wide_int pos_side = wi::ges_p (max_val, 0) ? max_val : neg_side;
++	      wide_int worst = wi::umax (neg_side, pos_side);
++	      dividend_prec = wi::min_precision (worst, UNSIGNED);
++	    }
++	}
++    }
++
+   if (SCALAR_INT_MODE_P (mode)
+       && optimize >= 2
+       && get_range_pos_neg (treeop0, currently_expanding_gimple_stmt) == 1
+@@ -9914,10 +9972,12 @@ expand_expr_divmod (tree_code code, machine_mode mode, tree treeop0,
+ 	 division or modulo.  Choose the cheaper sequence in that case.  */
+       do_pending_stack_adjust ();
+       start_sequence ();
+-      rtx uns_ret = expand_divmod (mod_p, code, mode, op0, op1, target, 1);
++      rtx uns_ret = expand_divmod (mod_p, code, mode, op0, op1, target, 1,
++				   dividend_prec, OPTAB_LIB_WIDEN);
+       rtx_insn *uns_insns = end_sequence ();
+       start_sequence ();
+-      rtx sgn_ret = expand_divmod (mod_p, code, mode, op0, op1, target, 0);
++      rtx sgn_ret = expand_divmod (mod_p, code, mode, op0, op1, target, 0,
++				   dividend_prec, OPTAB_LIB_WIDEN);
+       rtx_insn *sgn_insns = end_sequence ();
+       unsigned uns_cost = seq_cost (uns_insns, speed_p);
+       unsigned sgn_cost = seq_cost (sgn_insns, speed_p);
+@@ -9945,7 +10005,8 @@ expand_expr_divmod (tree_code code, machine_mode mode, tree treeop0,
+       emit_insn (sgn_insns);
+       return sgn_ret;
+     }
+-  return expand_divmod (mod_p, code, mode, op0, op1, target, unsignedp);
++  return expand_divmod (mod_p, code, mode, op0, op1, target, unsignedp,
++			dividend_prec, OPTAB_LIB_WIDEN);
+ }
+ 
+ /* Return true if EXP has a range of values [0..1], false
+diff --git a/gcc/optabs.cc b/gcc/optabs.cc
+index ed64d6831e2f..73cc68323690 100644
+--- a/gcc/optabs.cc
++++ b/gcc/optabs.cc
+@@ -1144,7 +1144,7 @@ expand_doubleword_mod (machine_mode mode, rtx op0, rtx op1, bool unsignedp)
+ 	}
+       rtx remainder = expand_divmod (1, TRUNC_MOD_EXPR, word_mode, sum,
+ 				     gen_int_mode (INTVAL (op1), word_mode),
+-				     NULL_RTX, 1, OPTAB_DIRECT);
++				     NULL_RTX, 1, -1, OPTAB_DIRECT);
+       if (remainder == NULL_RTX)
+ 	return NULL_RTX;
+ 
+@@ -1247,7 +1247,7 @@ expand_doubleword_divmod (machine_mode mode, rtx op0, rtx op1, rtx *rem,
+   if (op11 != const1_rtx)
+     {
+       rtx rem2 = expand_divmod (1, TRUNC_MOD_EXPR, mode, quot1, op11,
+-				NULL_RTX, unsignedp, OPTAB_DIRECT);
++				NULL_RTX, unsignedp, -1, OPTAB_DIRECT);
+       if (rem2 == NULL_RTX)
+ 	return NULL_RTX;
+ 
+@@ -1262,7 +1262,7 @@ expand_doubleword_divmod (machine_mode mode, rtx op0, rtx op1, rtx *rem,
+ 	return NULL_RTX;
+ 
+       rtx quot2 = expand_divmod (0, TRUNC_DIV_EXPR, mode, quot1, op11,
+-				 NULL_RTX, unsignedp, OPTAB_DIRECT);
++				 NULL_RTX, unsignedp, -1, OPTAB_DIRECT);
+       if (quot2 == NULL_RTX)
+ 	return NULL_RTX;
+ 
+diff --git a/gcc/testsuite/gcc.target/i386/divmod-range-1.c b/gcc/testsuite/gcc.target/i386/divmod-range-1.c
+new file mode 100644
+index 000000000000..57ab5149374a
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/divmod-range-1.c
+@@ -0,0 +1,15 @@
++/* Verify that VRP-derived range info reduces the unsigned divmod multiplier.  */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -march=x86-64 -mtune=generic -masm=att" } */
++
++unsigned int
++foo (unsigned int a)
++{
++  if (a > 1000000) __builtin_unreachable ();
++  return a / 10;
++}
++
++/* { dg-final { scan-assembler {\timulq\t\$429497139,} } } */
++/* { dg-final { scan-assembler {\tshrq\t\$32,} } } */
++/* { dg-final { scan-assembler-not {\$3435973837} } } */
++/* { dg-final { scan-assembler-not {\tshrq\t\$35,} } } */
+diff --git a/gcc/testsuite/gcc.target/i386/divmod-range-2.c b/gcc/testsuite/gcc.target/i386/divmod-range-2.c
+new file mode 100644
+index 000000000000..ac5e9edc7aa2
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/divmod-range-2.c
+@@ -0,0 +1,14 @@
++/* Verify that VRP-derived range info reduces the unsigned modulo multiplier.  */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -march=x86-64 -mtune=generic -masm=att" } */
++
++unsigned int
++foo (unsigned int a)
++{
++  if (a > 1000000) __builtin_unreachable ();
++  return a % 10;
++}
++
++/* { dg-final { scan-assembler {\timulq\t\$429497139,} } } */
++/* { dg-final { scan-assembler {\tshrq\t\$32,} } } */
++/* { dg-final { scan-assembler-not {\$3435973837} } } */
+diff --git a/gcc/testsuite/gcc.target/i386/divmod-range-3.c b/gcc/testsuite/gcc.target/i386/divmod-range-3.c
+new file mode 100644
+index 000000000000..bbca89b42c02
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/divmod-range-3.c
+@@ -0,0 +1,14 @@
++/* Verify that VRP-derived range info reduces the signed-divide-by-10 multiplier.  */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -march=x86-64 -mtune=generic -masm=att" } */
++
++int
++foo (int a)
++{
++  if (a > 1000000 || a < -1000000) __builtin_unreachable ();
++  return a / 10;
++}
++
++/* { dg-final { scan-assembler {\timulq\t\$429497139,} } } */
++/* { dg-final { scan-assembler-not {\$1717986919} } } */
++/* { dg-final { scan-assembler-not {\tsarq\t\$34,} } } */
+diff --git a/gcc/testsuite/gcc.target/i386/divmod-range-4.c b/gcc/testsuite/gcc.target/i386/divmod-range-4.c
+new file mode 100644
+index 000000000000..ea9b7926862d
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/divmod-range-4.c
+@@ -0,0 +1,14 @@
++/* Verify that VRP-derived range info shifts signed /7 from LONG to SHORT codegen.  */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -march=x86-64 -mtune=generic -masm=att" } */
++
++int
++foo (int a)
++{
++  if (a > 1000000 || a < -1000000) __builtin_unreachable ();
++  return a / 7;
++}
++
++/* { dg-final { scan-assembler {\timulq\t\$613567341,} } } */
++/* { dg-final { scan-assembler-not {\$-1840700269} } } */
++/* { dg-final { scan-assembler-not {\taddl\t%edi, %eax} } } */
+diff --git a/gcc/testsuite/gcc.target/i386/divmod-range-5.c b/gcc/testsuite/gcc.target/i386/divmod-range-5.c
+new file mode 100644
+index 000000000000..195f41bca9bb
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/divmod-range-5.c
+@@ -0,0 +1,13 @@
++/* Regression test: dividend with no narrower range must preserve baseline
++   codegen.  */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -march=x86-64 -mtune=generic -masm=att" } */
++
++unsigned int
++foo (unsigned int a)
++{
++  return a / 10;
++}
++
++/* { dg-final { scan-assembler {\$3435973837} } } */
++/* { dg-final { scan-assembler {\tshrq\t\$35,} } } */
+diff --git a/gcc/testsuite/gcc.target/i386/divmod-range-6.c b/gcc/testsuite/gcc.target/i386/divmod-range-6.c
+new file mode 100644
+index 000000000000..b1a178bca9f7
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/divmod-range-6.c
+@@ -0,0 +1,13 @@
++/* Regression test: dividend with no narrower range must preserve LONG-path
++   codegen.  */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -march=x86-64 -mtune=generic -masm=att" } */
++
++int
++foo (int a)
++{
++  return a / 7;
++}
++
++/* { dg-final { scan-assembler {\$-1840700269} } } */
++/* { dg-final { scan-assembler {\taddl\t%edi, %eax} } } */
+diff --git a/gcc/testsuite/gcc.target/i386/divmod-range-7.c b/gcc/testsuite/gcc.target/i386/divmod-range-7.c
+new file mode 100644
+index 000000000000..524b14b824c4
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/divmod-range-7.c
+@@ -0,0 +1,34 @@
++/* Verify that VRP-derived range info reduces the signed FLOOR_DIV multiplier.
++   Uses __GIMPLE FE because FLOOR_DIV_EXPR cannot be produced from C source.  */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -fgimple -march=x86-64 -mtune=generic -masm=att" } */
++
++int __GIMPLE (ssa)
++foo (int a)
++{
++  int t_2;
++  unsigned int au_4;
++  unsigned int range_5;
++
++__BB(2):
++  au_4 = (unsigned int) a_3(D);
++  range_5 = au_4 + 1000000u;
++  if (range_5 > 2000000u)
++    goto __BB3;
++  else
++    goto __BB4;
++
++__BB(3):
++  __builtin_unreachable ();
++
++__BB(4):
++  t_2 = a_3(D) __FLOOR_DIV 7;
++  return t_2;
++}
++
++/* { dg-final { scan-assembler {\timulq\t\$613567341,} } } */
++/* { dg-final { scan-assembler {\tshrq\t\$32,} } } */
++/* { dg-final { scan-assembler {\tsarl\t\$31,} } } */
++/* { dg-final { scan-assembler-times {\txorl\t} 2 } } */
++/* { dg-final { scan-assembler-not {\$2454267027} } } */
++/* { dg-final { scan-assembler-not {\tshrq\t\$34,} } } */
+diff --git a/gcc/testsuite/gcc.target/i386/pr115910.c b/gcc/testsuite/gcc.target/i386/pr115910.c
+index 5f1cd9aa010a..41e941423921 100644
+--- a/gcc/testsuite/gcc.target/i386/pr115910.c
++++ b/gcc/testsuite/gcc.target/i386/pr115910.c
+@@ -2,7 +2,8 @@
+ /* { dg-do compile { target { ! ia32 } } } */
+ /* { dg-options "-O2 -march=x86-64 -mtune=generic -masm=att" } */
+ /* { dg-final { scan-assembler-times {\timulq\t} 2 } } */
+-/* { dg-final { scan-assembler-times {\tshrq\t\$33,} 2 } } */
++/* { dg-final { scan-assembler-times {\tshrq\t\$32,} 1 } } */
++/* { dg-final { scan-assembler-times {\tshrq\t\$33,} 1 } } */
+ /* { dg-final { scan-assembler-not {\tsarl\t} } } */
+ 
+ int
