@@ -1,0 +1,66 @@
+diff --git a/gcc/config/riscv/zicond.md b/gcc/config/riscv/zicond.md
+index 314ff07a6d49..2acba53806e4 100644
+--- a/gcc/config/riscv/zicond.md
++++ b/gcc/config/riscv/zicond.md
+@@ -427,6 +427,36 @@ (define_insn_and_split "conditional_rand<mode>"
+   "operands[4] = gen_reg_rtx (word_mode);
+    operands[5] = gen_reg_rtx (word_mode);")
+ 
++;; rv64 pattern, but dealing with SI mode objects underneath.  We have
++;; to know the common term already has 33 or more sign bits for this
++;; to be safe.
++
++(define_split
++  [(set (match_operand:DI 0 "register_operand")
++	(plus:DI (if_then_else:DI
++		  (ne:DI (match_operand:DI 1 "register_operand") (const_int 0))
++		  (sign_extend:DI
++		   (plus:SI
++		    (subreg:SI (match_operand:DI 2 "register_operand") 0)
++		    (subreg:SI (match_operand:DI 3 "register_operand") 0)))
++		  (const_int 0))
++		 (if_then_else:DI
++		  (eq:DI (match_dup 1) (const_int 0))
++		  (match_dup 2)
++		  (const_int 0))))
++   (clobber (match_operand:DI 4 "register_operand"))]
++  "(TARGET_64BIT
++    && (TARGET_ZICOND || TARGET_XTHEADCONDMOV)
++    && num_sign_bit_copies (operands[2], DImode) >= 33)"
++  [(set (match_dup 4) (if_then_else:DI (ne:DI (match_dup 1) (const_int 0))
++				       (match_dup 3)
++				       (const_int 0)))
++   (set (match_dup 0) (sign_extend:DI (plus:SI (match_dup 2) (match_dup 5))))]
++  { 
++    operands[5] = gen_lowpart (SImode, operands[4]); 
++    operands[2] = gen_lowpart (SImode, operands[2]);
++  })
++
+ ;; We want to select between 2^n and 0.  Use an sCC insn to generate 1/0, then
+ ;; left shift that by N to get the final result
+ (define_split
+diff --git a/gcc/testsuite/gcc.target/riscv/zicond-sext-1.c b/gcc/testsuite/gcc.target/riscv/zicond-sext-1.c
+new file mode 100644
+index 000000000000..c1ba9923ef6d
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/riscv/zicond-sext-1.c
+@@ -0,0 +1,19 @@
++/* { dg-do compile { target { rv64 } } } */
++/* { dg-options "-march=rv64gcb_zicond -mabi=lp64d" } */
++/* { dg-skip-if "" { *-*-* } { "-O0" "-O1" "-Og" } } */
++
++int sh_0, sh_1, refpoc0;
++
++void
++f (short mvc[][2])
++{
++  int refpoc = refpoc0;
++  if (sh_0 ^ 1)
++    refpoc += sh_1;
++  int scale = sh_1 - refpoc;
++  mvc[0][1] = scale;
++}
++
++/* { dg-final { scan-assembler-times "czero\.eqz\t" 1 } } */
++/* { dg-final { scan-assembler-not "czero\.nez\t" } } */
++/* { dg-final { scan-assembler-times "addw\t" 1 } } */
