@@ -1,0 +1,13 @@
+diff --git a/gcc/expr.cc b/gcc/expr.cc
+index c654387ab016..721d82884550 100644
+--- a/gcc/expr.cc
++++ b/gcc/expr.cc
+@@ -10121,7 +10121,7 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
+ 	  do_pending_stack_adjust ();
+ 	  start_sequence ();
+ 	  if (target == NULL_RTX)
+-	    uns_ret = convert_to_mode (mode, op0, 1);
++	    uns_ret = convert_to_mode (mode, copy_rtx (op0), 1);
+ 	  else
+ 	    convert_move (target, op0, 1);
+ 	  rtx_insn *uns_insns = end_sequence ();
