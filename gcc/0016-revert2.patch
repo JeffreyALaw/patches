@@ -1,0 +1,314 @@
+commit a6bf8b776126dd487d3304090d1936e542afb76e
+Author: Jeff Law <jeffreyalaw@gmail.com>
+Date:   Fri Dec 4 21:59:30 2026 -0700
+
+    Revert "RISC-V: Tune return scheduling for RAS prediction"
+    
+    This reverts commit 0151a7bf5e3d237a12f263cc62ee49c390b67f78.
+
+diff --git a/gcc/config/riscv/riscv-protos.h b/gcc/config/riscv/riscv-protos.h
+index 85b2a97f179..e619ce6b25e 100644
+--- a/gcc/config/riscv/riscv-protos.h
++++ b/gcc/config/riscv/riscv-protos.h
+@@ -169,7 +169,6 @@ extern void riscv_expand_epilogue (int);
+ extern bool riscv_epilogue_uses (unsigned int);
+ extern bool riscv_can_use_return_insn (void);
+ extern rtx riscv_function_value (const_tree, const_tree, enum machine_mode);
+-extern bool riscv_ras_return_bypass_p (rtx_insn *, rtx_insn *);
+ extern bool riscv_store_data_bypass_p (rtx_insn *, rtx_insn *);
+ extern rtx riscv_gen_gpr_save_insn (struct riscv_frame_info *);
+ extern bool riscv_gpr_save_operation_p (rtx);
+diff --git a/gcc/config/riscv/riscv.cc b/gcc/config/riscv/riscv.cc
+index d8a1a12e773..985488dfa7e 100644
+--- a/gcc/config/riscv/riscv.cc
++++ b/gcc/config/riscv/riscv.cc
+@@ -289,8 +289,6 @@ struct riscv_tune_param
+   unsigned short memory_cost;
+   unsigned short fmv_cost;
+   bool use_divmod_expansion;
+-  /* Whether this tune assumes return-address-stack prediction.  */
+-  bool has_ras;
+   bool overlap_op_by_pieces;
+   bool use_zero_stride_load;
+   bool speculative_sched_vsetvl;
+@@ -347,9 +345,6 @@ static poly_int64 epilogue_cfa_sp_offset;
+ /* Which tuning parameters to use.  */
+ static const struct riscv_tune_param *tune_param;
+ 
+-/* Preserve the CPU's RAS setting when optimizing for size.  */
+-static bool riscv_has_ras;
+-
+ /* Which automaton to use for tuning.  */
+ enum riscv_microarchitecture_type riscv_microarchitecture;
+ 
+@@ -498,7 +493,6 @@ static const struct riscv_tune_param generic_tune_info = {
+   5,						/* memory_cost */
+   8,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  false,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -522,7 +516,6 @@ static const struct riscv_tune_param rocket_tune_info = {
+   5,						/* memory_cost */
+   8,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -546,7 +539,6 @@ static const struct riscv_tune_param sifive_7_tune_info = {
+   3,						/* memory_cost */
+   8,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -570,7 +562,6 @@ static const struct riscv_tune_param sifive_p400_tune_info = {
+   3,						/* memory_cost */
+   4,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -594,7 +585,6 @@ static const struct riscv_tune_param sifive_p600_tune_info = {
+   3,						/* memory_cost */
+   4,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -618,7 +608,6 @@ static const struct riscv_tune_param sifive_p550_tune_info = {
+   3,						/* memory_cost */
+   4,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -642,7 +631,6 @@ static const struct riscv_tune_param sifive_p870_tune_info = {
+   3,						/* memory_cost */
+   4,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  false,					/* has_ras */
+   true,						/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -666,7 +654,6 @@ static const struct riscv_tune_param thead_c906_tune_info = {
+   5,            /* memory_cost */
+   8,		/* fmv_cost */
+   false,	/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -690,7 +677,6 @@ static const struct riscv_tune_param xiangshan_nanhu_tune_info = {
+   3,						/* memory_cost */
+   3,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -714,7 +700,6 @@ static const struct riscv_tune_param generic_ooo_tune_info = {
+   4,						/* memory_cost */
+   4,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   true,						/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -793,7 +778,6 @@ static const struct riscv_tune_param xt_c9501_tune_info = {
+   5,						/* memory_cost */
+   2,						/* fmv_cost */
+   true,						/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -833,7 +817,6 @@ static const struct riscv_tune_param tt_ascalon_d8_tune_info = {
+   4,						/* memory_cost */
+   4,						/* fmv_cost */
+   true,						/* use_divmod_expansion */
+-  false,					/* has_ras */
+   true,						/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -857,7 +840,6 @@ static const struct riscv_tune_param optimize_size_tune_info = {
+   2,						/* memory_cost */
+   8,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  false,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -881,7 +863,6 @@ static const struct riscv_tune_param mips_p8700_tune_info = {
+   4,            /* memory_cost */
+   8,            /* fmv_cost */
+   true,         /* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,        /* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -905,7 +886,6 @@ static const struct riscv_tune_param mips_i8500_tune_info = {
+   4,      /* memory_cost.  */
+   8,      /* fmv_cost.  */
+   false,    /* use_divmod_expansion.  */
+-  true,					/* has_ras */
+   false,    /* overlap_op_by_pieces.  */
+   true,     /* use_zero_stride_load.  */
+   false,    /* speculative_sched_vsetvl.  */
+@@ -929,7 +909,6 @@ static const struct riscv_tune_param andes_25_tune_info = {
+   3,						/* memory_cost */
+   8,						/* fmv_cost */
+   true,						/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   false,					/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -952,7 +931,6 @@ static const struct riscv_tune_param xt_c908_tune_info= {
+   4,						/* memory_cost */
+   3,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   true,					/* overlap_op_by_pieces */
+   false,					/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -975,7 +953,6 @@ static const struct riscv_tune_param spacemit_x60_tune_info= {
+   5,						/* memory_cost */
+   6,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  false,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   false,					/* use_zero_stride_load */
+   true,						/* speculative_sched_vsetvl */
+@@ -999,7 +976,6 @@ static const struct riscv_tune_param spacemit_x100_tune_info = {
+   3,						/* memory_cost */
+   3,						/* fmv_cost */
+   false,					/* use_divmod_expansion */
+-  true,					/* has_ras */
+   true,						/* overlap_op_by_pieces */
+   false,					/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -1024,7 +1000,6 @@ static const struct riscv_tune_param andes_23_tune_info = {
+   3,						/* memory_cost */
+   8,						/* fmv_cost */
+   true,						/* use_divmod_expansion */
+-  false,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   false,					/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -1048,7 +1023,6 @@ static const struct riscv_tune_param andes_45_tune_info = {
+   3,						/* memory_cost */
+   8,						/* fmv_cost */
+   true,						/* use_divmod_expansion */
+-  true,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   false,					/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -1072,7 +1046,6 @@ static const struct riscv_tune_param arcv_rhx100_tune_info = {
+   2,					       /* memory_cost */
+   8,					       /* fmv_cost */
+   true,					       /* use_divmod_expansion */
+-  false,					/* has_ras */
+   false,				       /* overlap_op_by_pieces */
+   true,					       /* use_zero_stride_load */
+   false,				       /* speculative_sched_vsetvl */
+@@ -1097,7 +1070,6 @@ static const struct riscv_tune_param arcv_rmx100_tune_info = {
+   2,						/* memory_cost */
+   4,						/* fmv_cost */
+   true,						/* use_divmod_expansion */
+-  false,					/* has_ras */
+   false,					/* overlap_op_by_pieces */
+   true,						/* use_zero_stride_load */
+   false,					/* speculative_sched_vsetvl */
+@@ -11726,21 +11698,6 @@ riscv_can_use_return_insn (void)
+ 	  && ! need_shadow_stack_push_pop_p ());
+ }
+ 
+-/* A correctly predicted return can fetch from the caller before the
+-   instruction setting RA completes.  EH returns can use the same RTL
+-   pattern to jump to a handler whose address the RAS cannot predict.  */
+-bool
+-riscv_ras_return_bypass_p (rtx_insn *producer, rtx_insn *consumer)
+-{
+-  if (!riscv_has_ras || crtl->calls_eh_return
+-      || INSN_CODE (consumer) != CODE_FOR_simple_return_internal)
+-    return false;
+-
+-  rtx target = XEXP (XVECEXP (PATTERN (consumer), 0, 1), 0);
+-  return (REG_P (target) && REGNO (target) == RETURN_ADDR_REGNUM
+-	  && reg_set_p (target, producer));
+-}
+-
+ /* Given that there exists at least one variable that is set (produced)
+    by OUT_INSN and read (consumed) by IN_INSN, return true iff
+    IN_INSN represents one or more memory store operations and none of
+@@ -12812,7 +12769,6 @@ riscv_override_options_internal (struct gcc_options *opts)
+   const char *tune_string = get_tune_str (opts);
+   cpu = riscv_parse_tune (tune_string, false);
+   riscv_microarchitecture = cpu->microarchitecture;
+-  riscv_has_ras = cpu->tune_param->has_ras;
+   if (riscv_microarchitecture == spacemit_x60)
+     opts->x_TARGET_ADJUST_LMUL_COST = 1;
+   tune_param = opts->x_optimize_size
+diff --git a/gcc/config/riscv/riscv.md b/gcc/config/riscv/riscv.md
+index 8fc82d78040..709f3cc8bd9 100644
+--- a/gcc/config/riscv/riscv.md
++++ b/gcc/config/riscv/riscv.md
+@@ -5625,8 +5625,3 @@
+ (include "xt-c908.md")
+ (include "arcv-rmx100.md")
+ (include "arcv-rhx100.md")
+-
+-;; An ordinary return through RA can use a RAS prediction regardless
+-;; of which instruction produced the return address.
+-(define_bypass 0 "*" "*_branch,*_jump,*_int_call,*_jmp_insn"
+-  "riscv_ras_return_bypass_p")
+diff --git a/gcc/testsuite/gcc.target/riscv/return-ras-tune.c b/gcc/testsuite/gcc.target/riscv/return-ras-tune.c
+deleted file mode 100644
+index 1425e85f12e..00000000000
+--- a/gcc/testsuite/gcc.target/riscv/return-ras-tune.c
++++ /dev/null
+@@ -1,38 +0,0 @@
+-/* { dg-do compile } */
+-/* { dg-options "-O2 -march=rv64gc -mabi=lp64d -mno-save-restore -fsched-verbose=5 -fdump-rtl-sched2" } */
+-
+-/* Force an RA restore and change tunes within one translation unit.  */
+-__attribute__ ((target ("tune=xt-c9501fdvt")))
+-int with_ras (void)
+-{
+-  asm volatile ("" ::: "ra");
+-  return 1;
+-}
+-
+-__attribute__ ((target ("tune=generic")))
+-int without_ras (void)
+-{
+-  asm volatile ("" ::: "ra");
+-  return 2;
+-}
+-
+-/* Optimizing for size must not discard the CPU's RAS setting.  */
+-__attribute__ ((optimize ("Os"), target ("tune=xt-c9501fdvt")))
+-int with_ras_size (void)
+-{
+-  asm volatile ("" ::: "ra");
+-  return 3;
+-}
+-
+-/* An exception return's handler is not the RAS-predicted caller.  */
+-__attribute__ ((target ("tune=xt-c9501fdvt")))
+-void eh_return (long offset, void *handler)
+-{
+-  __builtin_eh_return (offset, handler);
+-}
+-
+-/* The scheduler's priority table lists the RA restore before and after
+-   scheduling.  Only the two ordinary RAS returns discount its latency.  */
+-/* { dg-final { scan-rtl-dump-times {\| +1 \| ra=\[sp[^\n]*generic_ooo_issue} 4 "sched2" } } */
+-/* { dg-final { scan-rtl-dump {\| +[2-9] \| ra=\[sp[^\n]* alu} "sched2" } } */
+-/* { dg-final { scan-rtl-dump {\| +[2-9] \| ra=\[sp[^\n]*generic_ooo_issue} "sched2" } } */
