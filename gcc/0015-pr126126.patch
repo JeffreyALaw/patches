@@ -1,13 +1,14 @@
-diff --git a/gcc/expr.cc b/gcc/expr.cc
-index c654387ab016..721d82884550 100644
---- a/gcc/expr.cc
-+++ b/gcc/expr.cc
-@@ -10121,7 +10121,7 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
- 	  do_pending_stack_adjust ();
- 	  start_sequence ();
- 	  if (target == NULL_RTX)
--	    uns_ret = convert_to_mode (mode, op0, 1);
-+	    uns_ret = convert_to_mode (mode, copy_rtx (op0), 1);
- 	  else
- 	    convert_move (target, op0, 1);
- 	  rtx_insn *uns_insns = end_sequence ();
+diff --git a/gcc/config/sh/sh.cc b/gcc/config/sh/sh.cc
+index fe8094b06641..7e83bd291a64 100644
+--- a/gcc/config/sh/sh.cc
++++ b/gcc/config/sh/sh.cc
+@@ -1691,7 +1691,7 @@ prepare_move_operands (rtx operands[], machine_mode mode)
+            {
+              rtx r0_rtx = gen_rtx_REG (GET_MODE (XEXP (adr, 1)), R0_REG);
+              emit_move_insn (r0_rtx, XEXP (adr, 1));
+-             XEXP (adr, 1) = r0_rtx;
++             XEXP (copy_rtx (adr), 1) = r0_rtx;
+            }
+        }
+     }
+
