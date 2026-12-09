@@ -1,0 +1,530 @@
+
+
+Change the default of -mrvv-max-lmul from m1 to m2, allowing the
+RISC-V auto-vectorizer to consider two-register groups.
+
+Across 23 SPEC CPU 2017 Rate workloads on two K3 boards and one V100,
+the m2 builds read and wrote 4.02 times as many bytes at vector spill
+slots as the m1 builds. Native profiles counted stores (spills) and
+loads (reloads) at compiler-identified slots.
+
+Each total sums one reference run per workload and cap on one board.
+The three boards agree at the precision shown. One TB is 10^12 bytes.
+
+  Cap  Workloads with events  Spills (10^9)  Reloads (10^9)  Slot traffic (TB)
+  m1                      10           1.04            5.24             0.1966
+  m2                      14           3.72           10.62             0.7901
+  m4                      16           9.70           32.13             4.8189
+  m8                      16          32.00           73.82            25.6613
+
+For 503.bwaves_r, m1 and m2 recorded no spills or reloads. At m4,
+bwaves executed 460,000 of each (117.76 MB). At m8, it executed
+8,270,600 of each (4.23 GB).
+
+Timing runs used one uninstrumented copy, VLEN=256 and explicit LMUL
+caps on unpatched GCC 089e4a047bdb at -O3. The table gives the
+geometric mean change in paired elapsed time relative to m1, with
+equal weight for each of the 23 workloads. Negative values mean
+shorter runs.
+
+  Board    Rounds used       m2       m4       m8
+  K3-11            1-4   -1.39%   -2.65%   +1.17%
+  K3-12            1-4   -1.29%   -2.45%   +0.77%
+  V100-1             1   -1.55%   -2.35%   -0.66%
+
+On K3, m2 reduced the geometric mean time by 1.29% to 1.39% relative
+to m1. At m4, the mean for the ten integer workloads was 0.52% to
+0.82% above m1. The mean for the 13 floating-point workloads was 4.67%
+to 5.24% below m1.
+
+For 525.x264_r, m2 reduced time by 8.6% on both K3 boards and by 4.1%
+on V100 over four paired rounds per board. The m1 and m2 reference
+runs each executed three vector spills and 12 reloads.
+
+Tested on riscv64-unknown-linux-gnu with QEMU.
+
+Assisted-by: Deepseek
+
+Slides
+https://docs.google.com/presentation/d/1nMao_KGO9YWk-dO5fUca4E1aRkERcDN98Lqzgs1_kjY/edit?usp=sharing
+
+Per-workload measurements
+https://docs.google.com/spreadsheets/d/1a5llCssMdQ708wL0phhDMO6UqU0BHGqTQoD8IqL2Eoc/edit?usp=sharing
+
+Version log
+
+v2: Dropped the store-lanes retry and the RISC-V subreg and VLMAX changes.
+
+gcc/ChangeLog:
+
+	* config/riscv/riscv.opt (mrvv-max-lmul=): Default to m2.
+	* doc/invoke.texi (RISC-V Options): Update the default.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/vect/bb-slp-subgroups-2.c: Select m1 for RVV SLP group count.
+	* gcc.dg/vect/bb-slp-subgroups-3.c: Ditto.
+	* gcc.dg/vect/slp-gap-1.c: Select m1 for the RVV dump scan.
+	* gcc.dg/vect/vect-127.c: Select m1 for the RVV store width.
+	* gcc.target/riscv/rvv/autovec/lmul-default.c: New test.
+	* gcc.target/riscv/rvv/autovec/param-autovec-mode.c: Update comment.
+	* gcc.target/riscv/rvv/autovec/pr110950.c: Select m1 for the gather
+	count.
+	* gcc.target/riscv/rvv/autovec/pr110989.c: Select m1 for the AVL scans.
+	* gcc.target/riscv/rvv/autovec/pr111313.c: Select m1 for the VLMAX
+	broadcast scan.
+	* gcc.target/riscv/rvv/autovec/pr112399.c: Match the reduction at
+	different LMULs.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect-1.c: Select m1 for the
+	segment and AVL counts.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect-2.c: Ditto.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect-3.c: Ditto.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect-4.c: Ditto.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect-5.c: Ditto.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect-6.c: Ditto.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect-7.c: Select m1 for
+	the eight-field segment store and vsetvli count.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect-10.c: Ditto.
+	* gcc.target/riscv/rvv/autovec/struct/struct_vect_noseg-1.c: Select m1
+	for the immediate AVL.
+	* gcc.target/riscv/rvv/autovec/subreg-extract.c: Select m1 for the slide
+	count.
+	* gcc.target/riscv/rvv/autovec/zve32f-2.c: Select m1 for the loop count.
+	* gcc.target/riscv/rvv/autovec/zve32x-2.c: Ditto.
+	* gcc.target/riscv/rvv/base/cpymem-1.c: Match variable-size copies at
+	different LMULs.
+	* gcc.target/riscv/rvv/base/pr114352-1.c: Match the vector add at
+	different LMULs.
+	* gcc.target/riscv/rvv/base/vf_avl-2.c: Select m1 for the AVL scans.
+	* gcc.target/riscv/rvv/base/vf_avl-3.c: Ditto.
+	* gcc.target/riscv/rvv/vsetvl/avl_prop-2.c: Ditto.
+	* gcc.target/riscv/rvv/vsetvl/pr112929-1.c: Ditto.
+	* gcc.target/riscv/rvv/vsetvl/pr112988-1.c: Ditto.
+	* gcc.target/riscv/stack-check-cfa-3.c: Select m1 for the vector frame
+	size.
+---
+
+ gcc/config/riscv/riscv.opt                           |  2 +-
+ gcc/doc/invoke.texi                                  |  3 +--
+ gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-2.c       |  1 +
+ gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-3.c       |  1 +
+ gcc/testsuite/gcc.dg/vect/slp-gap-1.c                |  1 +
+ gcc/testsuite/gcc.dg/vect/vect-127.c                 |  1 +
+ .../gcc.target/riscv/rvv/autovec/lmul-default.c      | 12 ++++++++++++
+ .../riscv/rvv/autovec/param-autovec-mode.c           |  5 ++---
+ .../gcc.target/riscv/rvv/autovec/pr110950.c          |  1 +
+ .../gcc.target/riscv/rvv/autovec/pr110989.c          |  1 +
+ .../gcc.target/riscv/rvv/autovec/pr111313.c          |  1 +
+ .../gcc.target/riscv/rvv/autovec/pr112399.c          |  2 +-
+ .../riscv/rvv/autovec/struct/struct_vect-1.c         |  2 ++
+ .../riscv/rvv/autovec/struct/struct_vect-10.c        |  1 +
+ .../riscv/rvv/autovec/struct/struct_vect-2.c         |  1 +
+ .../riscv/rvv/autovec/struct/struct_vect-3.c         |  1 +
+ .../riscv/rvv/autovec/struct/struct_vect-4.c         |  1 +
+ .../riscv/rvv/autovec/struct/struct_vect-5.c         |  1 +
+ .../riscv/rvv/autovec/struct/struct_vect-6.c         |  2 ++
+ .../riscv/rvv/autovec/struct/struct_vect-7.c         |  1 +
+ .../riscv/rvv/autovec/struct/struct_vect_noseg-1.c   |  1 +
+ .../gcc.target/riscv/rvv/autovec/subreg-extract.c    |  1 +
+ .../gcc.target/riscv/rvv/autovec/zve32f-2.c          |  1 +
+ .../gcc.target/riscv/rvv/autovec/zve32x-2.c          |  1 +
+ gcc/testsuite/gcc.target/riscv/rvv/base/cpymem-1.c   |  4 ++--
+ gcc/testsuite/gcc.target/riscv/rvv/base/pr114352-1.c |  2 +-
+ gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-2.c   |  1 +
+ gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-3.c   |  1 +
+ .../gcc.target/riscv/rvv/vsetvl/avl_prop-2.c         |  1 +
+ .../gcc.target/riscv/rvv/vsetvl/pr112929-1.c         |  1 +
+ .../gcc.target/riscv/rvv/vsetvl/pr112988-1.c         |  1 +
+ gcc/testsuite/gcc.target/riscv/stack-check-cfa-3.c   |  2 ++
+ 32 files changed, 48 insertions(+), 10 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.target/riscv/rvv/autovec/lmul-default.c
+
+diff --git a/gcc/config/riscv/riscv.opt b/gcc/config/riscv/riscv.opt
+index 945669704dc1..9f72f1d51be3 100644
+--- a/gcc/config/riscv/riscv.opt
++++ b/gcc/config/riscv/riscv.opt
+@@ -347,7 +347,7 @@ EnumValue
+ Enum(rvv_max_lmul) String(conv-dynamic) Value(RVV_CONV_DYNAMIC)
+ 
+ mrvv-max-lmul=
+-Target RejectNegative Joined Enum(rvv_max_lmul) Var(rvv_max_lmul) Init(RVV_M1)
++Target RejectNegative Joined Enum(rvv_max_lmul) Var(rvv_max_lmul) Init(RVV_M2)
+ -mrvv-max-lmul=<string>	Set the RVV LMUL of auto-vectorization.
+ 
+ madjust-lmul-cost
+diff --git a/gcc/doc/invoke.texi b/gcc/doc/invoke.texi
+index 6d36a381f821..4d3002511f2b 100644
+--- a/gcc/doc/invoke.texi
++++ b/gcc/doc/invoke.texi
+@@ -31881,8 +31881,7 @@ This option allows explicit control over the maximum length multiplier (LMUL)
+ used when generating code for the RISC-V Vector Extensions (RVV).
+ The @var{value} parameter is specified as a string keyword and may be
+ one of @samp{m1}, @samp{m2}, @samp{m4}, @samp{m8}, or @samp{dynamic}.  The
+-default is @samp{m1} for compatibility with existing hardware that does not
+-support the other options.
++default is @samp{m2}.
+ 
+ @opindex madjust-lmul-cost
+ @opindex mno-adjust-lmul-cost
+diff --git a/gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-2.c b/gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-2.c
+index 2ee50039af38..2d825e10915d 100644
+--- a/gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-2.c
++++ b/gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-2.c
+@@ -1,4 +1,5 @@
+ /* { dg-additional-options "-std=gnu17" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" { target riscv_v } } */
+ /* { dg-require-effective-target vect_int } */
+ /* { dg-require-effective-target vect_perm } */
+ /* PR tree-optimization/67682.  */
+diff --git a/gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-3.c b/gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-3.c
+index 1b3d5d99eca4..adc5cb33f915 100644
+--- a/gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-3.c
++++ b/gcc/testsuite/gcc.dg/vect/bb-slp-subgroups-3.c
+@@ -1,4 +1,5 @@
+ /* { dg-additional-options "-std=gnu17" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" { target riscv_v } } */
+ /* { dg-require-effective-target vect_int } */
+ /* { dg-require-effective-target vect_int_mult } */
+ /* PR tree-optimization/67682.  */
+diff --git a/gcc/testsuite/gcc.dg/vect/slp-gap-1.c b/gcc/testsuite/gcc.dg/vect/slp-gap-1.c
+index 74bde8219d9a..c0b7232d32e5 100644
+--- a/gcc/testsuite/gcc.dg/vect/slp-gap-1.c
++++ b/gcc/testsuite/gcc.dg/vect/slp-gap-1.c
+@@ -1,4 +1,5 @@
+ /* { dg-do compile } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" { target riscv_v } } */
+ /* { dg-additional-options "-O3" } */
+ 
+ typedef unsigned char uint8_t;
+diff --git a/gcc/testsuite/gcc.dg/vect/vect-127.c b/gcc/testsuite/gcc.dg/vect/vect-127.c
+index 8b913dcf944f..c31d23efbba2 100644
+--- a/gcc/testsuite/gcc.dg/vect/vect-127.c
++++ b/gcc/testsuite/gcc.dg/vect/vect-127.c
+@@ -1,4 +1,5 @@
+ // { dg-do compile }
++/* { dg-additional-options "-mrvv-max-lmul=m1" { target riscv_v } } */
+ // { dg-require-effective-target vect_int }
+ 
+ void foo (int *p)
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/lmul-default.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/lmul-default.c
+new file mode 100644
+index 000000000000..eee6ea6c388e
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/lmul-default.c
+@@ -0,0 +1,12 @@
++/* { dg-do compile { target riscv_v } } */
++/* { dg-options "-O3 -fno-vect-cost-model -mrvv-vector-bits=scalable" } */
++/* { dg-skip-if "explicit LMUL cap" { *-*-* } { "-mrvv-max-lmul=*" } } */
++
++void
++add (unsigned int *restrict dst, const unsigned int *src, unsigned int n)
++{
++  for (unsigned int i = 0; i < n; ++i)
++    dst[i] += src[i];
++}
++
++/* { dg-final { scan-assembler {vsetvli\s+[^\n]*,e32,m2,} } } */
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/param-autovec-mode.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/param-autovec-mode.c
+index 560384286264..1e73bc47e80c 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/param-autovec-mode.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/param-autovec-mode.c
+@@ -1,9 +1,8 @@
+ /* { dg-do compile } */
+ /* { dg-options "-O3 -march=rv64gcv -mabi=lp64d --param=riscv-autovec-mode=V4QI -fdump-tree-vect-details" } */
+ 
+-/* By default we will use RVVM1SI mode for vectorization because N is not
+-   known.  Check that we use V4QI and create an epilogue when the autovec-mode
+-   param is specified.  */
++/* A variable trip count normally uses a scalable mode.  Check that the
++   autovec-mode parameter selects V4QI and creates an epilogue.  */
+ 
+ void
+ foo (int *a, int *b, int n)
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr110950.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr110950.c
+index 49d96800f812..51088108cb65 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr110950.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr110950.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-march=rv64gcv -mabi=lp64d -mrvv-vector-bits=scalable -Ofast -fno-vect-cost-model" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ int a;
+ void b() {
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr110989.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr110989.c
+index 5922279b9e25..6d0b56978fc3 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr110989.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr110989.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-march=rv64gcv -mabi=lp64d -mrvv-vector-bits=scalable -Ofast -fno-schedule-insns -fno-schedule-insns2" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ int a, b, c;
+ double *d;
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr111313.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr111313.c
+index 4a9f9469fbca..8fc3450abf25 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr111313.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr111313.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-march=rv64gcv -mabi=lp64d -mrvv-vector-bits=scalable -O3 -fno-schedule-insns -fno-schedule-insns2 -fno-vect-cost-model" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #define K 32
+ short in[2*K][K];
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr112399.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr112399.c
+index 3e5b9457d68e..c9d5496b0136 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr112399.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/pr112399.c
+@@ -6,7 +6,7 @@
+ /*
+ ** foo:
+ **   ...
+-**   vsetvli\s*[a-x0-9]+,\s*[a-x0-9]+,\s*e64,\s*m1,\s*tu,\s*m[au]
++**   vsetvli\s*[a-x0-9]+,\s*[a-x0-9]+,\s*e64,\s*m[1248],\s*tu,\s*m[au]
+ **   vle64\.v\s*v[0-9]+,\s*0\([a-x0-9]+\)
+ **   vle64\.v\s*v[0-9]+,\s*0\([a-x0-9]+\)
+ **   vfmul\.vv\s*v[0-9]+,\s*v[0-9]+,\s*v[0-9]+
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-1.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-1.c
+index b4c04a3dad88..7fe715bcaaec 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-1.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-1.c
+@@ -1,5 +1,7 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=zvl -funroll-all-loops -fno-schedule-insns -fno-schedule-insns2" } */
++/* The segment counts and immediate AVLs below are for m1.  */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #include <stdint-gcc.h>
+ #ifndef TYPE
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-10.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-10.c
+index b80e174f6e04..9ffaf54f71d5 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-10.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-10.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=scalable -fno-vect-cost-model" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #define TYPE _Float16
+ #define ITYPE int16_t
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-2.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-2.c
+index 20a0b94882f6..c0711eaedd80 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-2.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-2.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=zvl -funroll-all-loops -fno-schedule-insns -fno-schedule-insns2" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #define TYPE uint16_t
+ #include "struct_vect-1.c"
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-3.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-3.c
+index fc2db42e3f6b..2f67cc9b970e 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-3.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-3.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=zvl -funroll-all-loops -fno-schedule-insns -fno-schedule-insns2" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #define TYPE uint32_t
+ #include "struct_vect-1.c"
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-4.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-4.c
+index 7d2d018bfa83..80c22e073827 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-4.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-4.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=zvl -funroll-all-loops -fno-schedule-insns -fno-schedule-insns2" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #define TYPE uint64_t
+ #include "struct_vect-1.c"
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-5.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-5.c
+index 67cc473f83c2..65f88aba49c1 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-5.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-5.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=zvl -funroll-all-loops -fno-schedule-insns -fno-schedule-insns2" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #define TYPE float
+ #include "struct_vect-1.c"
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-6.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-6.c
+index 59020b06daf7..bdacf7433c47 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-6.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-6.c
+@@ -1,5 +1,7 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=scalable -fno-vect-cost-model" } */
++/* Eight byte fields fit in a single segment instruction at m1.  */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #include <stdint-gcc.h>
+ 
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-7.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-7.c
+index c13f1e771023..9031b156fa45 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-7.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect-7.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=scalable -fno-vect-cost-model" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #define TYPE uint16_t
+ #define ITYPE int16_t
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect_noseg-1.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect_noseg-1.c
+index e15eef476f93..62d780608e1b 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect_noseg-1.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/struct/struct_vect_noseg-1.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-additional-options "-std=c99 -march=rv32gcv_zvfh -mabi=ilp32d -mrvv-vector-bits=zvl -funroll-all-loops -fno-schedule-insns -fno-schedule-insns2 -mno-autovec-segment" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #include "struct_vect-1.c"
+ 
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/subreg-extract.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/subreg-extract.c
+index a2b568a0ee74..9d103d10fa35 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/subreg-extract.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/subreg-extract.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-O3 -march=rv64gcv_zvl256b -mabi=lp64d -mrvv-vector-bits=zvl -fno-vect-cost-model" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ int a[35] = { 1, 1, 3 };
+ 
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/zve32f-2.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/zve32f-2.c
+index 34fb4393480e..fc5c7a133c3e 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/zve32f-2.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/zve32f-2.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-march=rv32gc_zve32f -mabi=ilp32d -fno-vect-cost-model -mrvv-vector-bits=zvl -fdump-tree-vect-details" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #include "template-1.h"
+ 
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/autovec/zve32x-2.c b/gcc/testsuite/gcc.target/riscv/rvv/autovec/zve32x-2.c
+index 2b242c1aebcb..d14386b25d1b 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/autovec/zve32x-2.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/autovec/zve32x-2.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-march=rv32gc_zve32x -mabi=ilp32d -fno-vect-cost-model -mrvv-vector-bits=zvl -fdump-tree-vect-details" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ #include "template-1.h"
+ 
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/base/cpymem-1.c b/gcc/testsuite/gcc.target/riscv/rvv/base/cpymem-1.c
+index 5e35204fd375..4712183ebfbd 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/base/cpymem-1.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/base/cpymem-1.c
+@@ -14,7 +14,7 @@ extern void *memcpy(void *__restrict dest, const void *__restrict src, __SIZE_TY
+ /* memcpy should be implemented using the cpymem pattern.
+ ** f1:
+ XX	\.L\d+: # local label is ignored
+-**	vsetvli\s+[ta][0-7],a2,e8,m1,ta,ma
++**	vsetvli\s+[ta][0-7],a2,e8,m[1248],ta,ma
+ **	vle8\.v\s+v\d+,0\(a1\)
+ **	vse8\.v\s+v\d+,0\(a0\)
+ **	add\s+a1,a1,[ta][0-7]
+@@ -33,7 +33,7 @@ void f1 (void *a, void *b, __SIZE_TYPE__ l)
+    overflow is undefined.
+ ** f2:
+ XX	\.L\d+: # local label is ignored
+-**	vsetvli\s+[ta][0-7],a2,e8,m1,ta,ma
++**	vsetvli\s+[ta][0-7],a2,e8,m[1248],ta,ma
+ **	vle8\.v\s+v\d+,0\(a1\)
+ **	vse8\.v\s+v\d+,0\(a0\)
+ **	add\s+a1,a1,[ta][0-7]
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/base/pr114352-1.c b/gcc/testsuite/gcc.target/riscv/rvv/base/pr114352-1.c
+index c21be05889e4..8a5b1c4c9f83 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/base/pr114352-1.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/base/pr114352-1.c
+@@ -22,7 +22,7 @@ test_1 (int *a, int *b, int *out, unsigned count)
+ /*
+ ** test_2:
+ ** ...
+-** vsetvli\s+[atx][0-9]+,\s*[atx][0-9]+,\s*e32,\s*m1,\s*ta,\s*ma
++** vsetvli\s+[atx][0-9]+,\s*[atx][0-9]+,\s*e32,\s*m[1248],\s*ta,\s*ma
+ ** ...
+ ** vadd\.vv\s+v[0-9]+,\s*v[0-9]+,\s*v[0-9]+
+ ** ...
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-2.c b/gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-2.c
+index d984293abc01..c81664d8afbe 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-2.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-2.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-O3 -march=rv64gcv -mabi=lp64d -mrvv-vector-bits=zvl" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ float f[12][100];
+ 
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-3.c b/gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-3.c
+index 5d2902b89546..bd1b06dd9ad7 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-3.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/base/vf_avl-3.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-O3 -march=rv64gcv -mabi=lp64d -mrvv-vector-bits=zvl" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ void foo (int *src, int *dst, int size) {
+  int i;
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/avl_prop-2.c b/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/avl_prop-2.c
+index edb12a126647..142a203eb716 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/avl_prop-2.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/avl_prop-2.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-mrvv-vector-bits=scalable -march=rv64gc_zve32f -mabi=lp64d -O3 -mrvv-vector-bits=zvl -fno-thread-jumps" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ int d0, sj, v0, rp, zi;
+ 
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr112929-1.c b/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr112929-1.c
+index 9ab04b07c127..d380216aba12 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr112929-1.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr112929-1.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-mrvv-vector-bits=scalable -march=rv64gcv -mabi=lp64d -O3" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ int printf(char *, ...);
+ int a, l, i, p, q, t, n, o;
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr112988-1.c b/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr112988-1.c
+index 1facfd55d797..4d94fad1829a 100644
+--- a/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr112988-1.c
++++ b/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr112988-1.c
+@@ -1,5 +1,6 @@
+ /* { dg-do compile } */
+ /* { dg-options "-mrvv-vector-bits=scalable -march=rv64gcv -mabi=lp64d -O3" } */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ 
+ int a = 0;
+ int p, q, r, x = 230;
+diff --git a/gcc/testsuite/gcc.target/riscv/stack-check-cfa-3.c b/gcc/testsuite/gcc.target/riscv/stack-check-cfa-3.c
+index 225dfae661d2..c42fb2f9cd89 100644
+--- a/gcc/testsuite/gcc.target/riscv/stack-check-cfa-3.c
++++ b/gcc/testsuite/gcc.target/riscv/stack-check-cfa-3.c
+@@ -1,5 +1,7 @@
+ /* { dg-do compile } */
+ /* { dg-options "-O3 -march=rv64gcv -mabi=lp64d -fstack-clash-protection -funwind-tables -fno-stack-protector" } */
++/* The CFA expressions below encode the frame size generated at m1.  */
++/* { dg-additional-options "-mrvv-max-lmul=m1" } */
+ /* { dg-require-effective-target supports_stack_clash_protection } */
+ 
+ #include "stack-check-prologue-16.c"
+
+base-commit: ca063f86ad1f3cdceb626b39141afe73807ac51f
+-- 
+2.43.0
+
+
