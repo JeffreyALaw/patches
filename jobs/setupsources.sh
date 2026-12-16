@@ -19,16 +19,16 @@ git config --global safe.directory '*'
 for repo in $*; do
   case $repo in
     gcc)
-      url=git://gcc.gnu.org/git/gcc.git
+      url=https://git.gcc.coretoolchain.dev/gcc
       ;;
     binutils-gdb)
-      url=git://sourceware.org/git/binutils-gdb.git
+      url=https://git.binutils.coretoolchain.dev/binutils-gdb
       ;;
     newlib-cygwin)
       url=https://sourceware.org/git/newlib-cygwin.git
       ;;
     glibc)
-      url=https://sourceware.org/git/glibc.git
+      url=https://git.glibc.coretoolchain.dev/glibc
       ;;
     linux)
       url=https://github.com/torvalds/linux.git
