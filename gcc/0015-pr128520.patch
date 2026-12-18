@@ -1,0 +1,167 @@
+diff --git a/gcc/rtl-ssa/accesses.cc b/gcc/rtl-ssa/accesses.cc
+index d89bc40f6686..fc5da2d67b5b 100644
+--- a/gcc/rtl-ssa/accesses.cc
++++ b/gcc/rtl-ssa/accesses.cc
+@@ -1350,6 +1350,11 @@ bool
+ function_info::remains_available_at_insn (const set_info *set,
+ 					  insn_info *insn)
+ {
++  /* Be extra careful for functions with setjmp calls.  We do not
++     have an accurate CFG.  */
++  if (m_fn->calls_setjmp)
++    return false;
++
+   auto *ebb = set->ebb ();
+   gcc_checking_assert (ebb == insn->ebb ());
+ 
+@@ -1376,6 +1381,11 @@ function_info::remains_available_at_insn (const set_info *set,
+ bool
+ function_info::remains_available_on_exit (const set_info *set, bb_info *bb)
+ {
++  /* Be extra careful for functions with setjmp calls.  We do not
++     have an accurate CFG.  */
++  if (m_fn->calls_setjmp)
++    return false;
++
+   if (HARD_REGISTER_NUM_P (set->regno ())
+       && TEST_HARD_REG_BIT (m_clobbered_by_calls, set->regno ()))
+     {
+@@ -1416,6 +1426,11 @@ use_info *
+ function_info::make_use_available (use_info *use, bb_info *bb,
+ 				   bool will_be_debug_use)
+ {
++  /* Be extra careful for functions with setjmp calls.  We do not
++     have an accurate CFG.  */
++  if (m_fn->calls_setjmp)
++    return nullptr;
++
+   set_info *def = use->def ();
+   if (!def)
+     return use;
+diff --git a/gcc/rtl-ssa/change-utils.h b/gcc/rtl-ssa/change-utils.h
+index 22012335e852..51d5c5aaea4f 100644
+--- a/gcc/rtl-ssa/change-utils.h
++++ b/gcc/rtl-ssa/change-utils.h
+@@ -60,6 +60,11 @@ template<typename IgnorePredicates>
+ bool
+ restrict_movement (insn_change &change, IgnorePredicates ignore)
+ {
++  // Do not allow movement across a REG_SETJMP.  If one is in the path, then
++  // we'll adjust the move_range appropriately and bubble up the return value.
++  if (!restrict_movement_for_setjmp (change.move_range, change.insn ()))
++    return false;
++
+   // Uses generally lead to failure quicker, so test those first.
+   return (restrict_movement_for_uses (change.move_range,
+ 				      change.new_uses, ignore)
+diff --git a/gcc/rtl-ssa/movement.h b/gcc/rtl-ssa/movement.h
+index 8787d3b5346c..0011bbbcba15 100644
+--- a/gcc/rtl-ssa/movement.h
++++ b/gcc/rtl-ssa/movement.h
+@@ -276,6 +276,51 @@ restrict_movement_for_defs (insn_range_info &move_range, def_array defs,
+   return bool (move_range);
+ }
+ 
++// We must not move things across REG_SETJMP notes, so clamp the
++// movement range appropriately. 
++inline bool
++restrict_movement_for_setjmp (insn_range_info &move_range,
++			      const insn_info *ref_insn)
++{
++  // We can get here with an invalidated range, so just return
++  // immediately in that case.
++  if (!move_range)
++    return false;
++
++  // If this function does not call setjmp, or the insn is a temporary/debug
++  // then movement is not restricted by this routine.  Just return TRUE
++  // without adjusting anything. 
++  if (!cfun->calls_setjmp
++      || ref_insn->is_temporary ()
++      || ref_insn->is_debug_insn ())
++    return true;
++
++  // Walk forward and backwards to make sure we don't cross a REG_SETJMP.
++  if (*ref_insn < *move_range.last)
++    for (insn_info *p = ref_insn->next_nondebug_insn ();
++	 p && *p <= *move_range.last;
++	 p = p->next_nondebug_insn ())
++      if (p->is_real () && p->is_call ()
++	  && find_reg_note (p->rtl (), REG_SETJMP, NULL_RTX))
++	{
++	  move_range = move_earlier_than (move_range, p);
++	  break;
++	}
++
++  if (move_range && *move_range.first < *ref_insn)
++    for (insn_info *p = ref_insn->prev_nondebug_insn ();
++	 p && *p >= *move_range.first;
++	 p = p->prev_nondebug_insn ())
++      if (p->is_real () && p->is_call ()
++	  && find_reg_note (p->rtl (), REG_SETJMP, NULL_RTX))
++	{
++	  move_range = move_later_than (move_range, p);
++	  break;
++	}
++
++  return bool (move_range);
++}
++
+ // Like restrict_movement_for_defs, but for the uses in USES.
+ template<typename IgnorePredicates>
+ bool
+@@ -314,6 +359,15 @@ restrict_movement_for_uses (insn_range_info &move_range, use_array uses,
+       if (access)
+ 	move_range = move_earlier_than (move_range, access_insn (access));
+ 
++      // We can be called from the fusion pass with temporary INSN_INFOs,
++      // protect ourselves from walking that chain when looking for
++      // REG_SETJMP crossings.
++      const insn_info *ref_insn = (!use->insn ()->is_temporary ()
++				   ? use->insn ()
++				   : set->insn ());
++      if (!restrict_movement_for_setjmp (move_range, ref_insn))
++	return false;
++
+       // If USE uses a hard register, take any call clobbers into account too.
+       // SET will necessarily occur after any previous call clobber, so we
+       // only need to check for later clobbers.
+diff --git a/gcc/testsuite/gcc.dg/torture/pr128520.c b/gcc/testsuite/gcc.dg/torture/pr128520.c
+new file mode 100644
+index 000000000000..e21e367dd497
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr128520.c
+@@ -0,0 +1,33 @@
++/* PR rtl-optimization/128520 */
++/* { dg-do run } */
++/* { dg-require-effective-target indirect_jumps } */
++
++#include <setjmp.h>
++
++jmp_buf jb;
++int g;
++unsigned long long a[4][3];
++
++int
++main (void)
++{
++  for (int i = 0; i < 4; i++)
++    {
++      g |= a[i][0];
++      if (setjmp (jb) == 0)
++    {
++      int j = (i + 1) % 4;
++      if ((a[j][2] & 1) || (a[j][1] == 0 && a[j][0] < 1))
++        longjmp (jb, 1);
++    }
++      int j = (i + 1) % 4;
++      a[j][0] = 5;
++      a[j][1] = 0;
++      a[j][2] = 0;
++    }
++  setjmp (jb);
++  if (a[0][0] != 5 || a[1][0] != 5 || a[2][0] != 5 || a[3][0] != 5)
++    __builtin_abort ();
++  return 0;
++}
++
