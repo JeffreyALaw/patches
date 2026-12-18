@@ -1,0 +1,139 @@
+diff --git a/gcc/testsuite/gcc.dg/pr129421.c b/gcc/testsuite/gcc.dg/pr129421.c
+new file mode 100644
+index 00000000000..023ae99466b
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/pr129421.c
+@@ -0,0 +1,91 @@
++/* PR tree-optimization/129421 */
++/* PR tree-optimization/129521 */
++/* { dg-do run } */
++/* { dg-options "-O2" } */
++
++volatile int n = 1;
++
++__attribute__((noipa)) int
++f1 (void)
++{
++  char *p = __builtin_calloc (8, 1);
++  p[__builtin_strlen (p)] = 8;
++  __builtin_memset (p, 0, n);
++  int r = p[0];
++  __builtin_free (p);
++  return r;
++}
++
++__attribute__((noipa)) int
++f2 (void)
++{
++  char *p = __builtin_calloc (8, 1);
++  __builtin_strcat (p, "ab");
++  __builtin_memset (p, 0, n);
++  int r = p[0];
++  __builtin_free (p);
++  return r;
++}
++
++__attribute__((noipa)) int
++f3 (const char *s)
++{
++  char *p = __builtin_calloc (8, 1);
++  __builtin_strcpy (p, s);
++  __builtin_memset (p, 0, n);
++  int r = p[0];
++  __builtin_free (p);
++  return r;
++}
++
++__attribute__((noipa)) int
++f4 (const char *s)
++{
++  char *p = __builtin_calloc (8, 1);
++  __builtin_strcat (p, s);
++  __builtin_memset (p, 0, n);
++  int r = p[0];
++  __builtin_free (p);
++  return r;
++}
++
++__attribute__((noipa)) int
++f5 (void)
++{
++  char *p = __builtin_calloc (8, 1);
++  *__builtin_strchr (p, 0) = 7;
++  __builtin_memset (p, 0, n);
++  int r = p[0];
++  __builtin_free (p);
++  return r;
++}
++
++__attribute__((noipa)) char *
++f6 (const char *s)
++{
++  char *p = __builtin_malloc (8);
++  __builtin_strcpy (p, s);
++  __builtin_memset (p, 0, 8);
++  return p;
++}
++
++int
++main (void)
++{
++  if (f1 () != 0)
++    __builtin_abort ();
++  if (f2 () != 0)
++    __builtin_abort ();
++  if (f3 ("abc") != 0)
++    __builtin_abort ();
++  if (f4 ("abc") != 0)
++    __builtin_abort ();
++  if (f5 () != 0)
++    __builtin_abort ();
++  char *p = f6 ("abc");
++  for (int i = 0; i < 8; i++)
++    if (p[i] != 0)
++      __builtin_abort ();
++  __builtin_free (p);
++  return 0;
++}
+diff --git a/gcc/tree-ssa-strlen.cc b/gcc/tree-ssa-strlen.cc
+index 3a2563eac11..311fb5b02a8 100644
+--- a/gcc/tree-ssa-strlen.cc
++++ b/gcc/tree-ssa-strlen.cc
+@@ -1683,6 +1683,7 @@ adjust_related_strinfos (location_t loc, strinfo *origsi, tree adj)
+ 	  si->full_string_p = origsi->full_string_p;
+ 
+ 	  si->endptr = NULL_TREE;
++	  si->stmt = NULL;
+ 	  si->dont_invalidate = true;
+ 	}
+       nsi = get_next_strinfo (si);
+@@ -3948,9 +3949,10 @@ strlen_pass::handle_builtin_memset (bool *zero_write)
+   /* Check for overflow.  */
+   maybe_warn_overflow (memset_stmt, false, memset_size, NULL, false, true);
+ 
+-  /* Bail when there is no statement associated with the destination
+-     (the statement may be null even when SI1->ALLOC is not).  */
+-  if (!si1->stmt)
++  /* Bail when the destination is no longer associated with its allocation
++     statement (SI1->STMT may be null or a delayed length computation such
++     as strcpy/strcat even when SI1->ALLOC is still set).  */
++  if (si1->stmt != alloc_stmt)
+     return false;
+ 
+   /* Avoid optimizing if store is at a variable offset from the beginning
+@@ -3980,6 +3982,7 @@ strlen_pass::handle_builtin_memset (bool *zero_write)
+       si1->nonzero_chars = build_int_cst (size_type_node, 0);
+       si1->full_string_p = true;
+       si1->stmt = gsi_stmt (gsi1);
++      si1->alloc = si1->stmt;
+     }
+   else
+     return false;
+@@ -5747,6 +5750,7 @@ strlen_pass::handle_assign (tree lhs, tree rhs, bool *zero_write)
+ 		  si1->nonzero_chars = build_int_cst (size_type_node, 0);
+ 		  si1->full_string_p = true;
+ 		  si1->stmt = gsi_stmt (gsi1);
++		  si1->alloc = si1->stmt;
+ 		  gimple *stmt = gsi_stmt (m_gsi);
+ 		  unlink_stmt_vdef (stmt);
+ 		  gsi_remove (&m_gsi, true);
