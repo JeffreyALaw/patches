@@ -1,0 +1,47 @@
+diff --git a/gcc/compare-elim.cc b/gcc/compare-elim.cc
+index 2c18dee817a4..cfa9bf229362 100644
+--- a/gcc/compare-elim.cc
++++ b/gcc/compare-elim.cc
+@@ -726,7 +726,9 @@ try_merge_compare (struct comparison *cmp)
+ {
+   rtx_insn *cmp_insn = cmp->insn;
+ 
+-  if (cmp->in_b != const0_rtx || cmp->in_a_setter == NULL)
++  /* A comparison of NOT (IN_A) cannot be merged into the setter of IN_A,
++     since the merged comparison would test IN_A rather than NOT (IN_A).  */
++  if (cmp->in_b != const0_rtx || cmp->in_a_setter == NULL || cmp->not_in_a)
+     return false;
+   rtx in_a = cmp->in_a;
+   df_ref use;
+diff --git a/gcc/testsuite/gcc.dg/torture/pr129419.c b/gcc/testsuite/gcc.dg/torture/pr129419.c
+new file mode 100644
+index 000000000000..a0f971b421a1
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr129419.c
+@@ -0,0 +1,26 @@
++/* PR rtl-optimization/129419 */
++/* { dg-do run { target longlong64 } } */
++
++static volatile unsigned long long X = 0xfffffffeffffffffULL;
++
++__attribute__((noipa)) unsigned long long
++g (void)
++{
++  return X;
++}
++
++__attribute__((noipa)) void
++h (void)
++{
++}
++
++int
++main (void)
++{
++  unsigned long long x = g ();
++  h ();
++  x = ~x;
++  if (!((long long) x > (unsigned) x))
++    __builtin_abort ();
++  return 0;
++}
