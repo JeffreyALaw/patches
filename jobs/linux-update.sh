@@ -97,6 +97,7 @@ case "${TARGET}" in
   microblaze*-* | microblaze*-*-* | microblaze*-*-*-*)
     export ARCH=microblaze
     export STRIPKGDBCONFIG=yes
+    export KERNEL=false
     ;;
     
   mips64-*-*)
@@ -119,6 +120,7 @@ case "${TARGET}" in
 
   or1k*-* | or1k*-*-* | or1k*-*-*-*)
     export ARCH=openrisc
+    export KERNEL=false
     ;;
     
     
