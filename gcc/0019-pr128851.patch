@@ -1,0 +1,796 @@
+
+
+From: Kyrylo Tkachov <ktkachov@nvidia.com>
+
+get_inner_reference adds the constant parts of an array or field
+reference to the variable offset, and fold factors the sum.  For
+
+  struct s { unsigned S[4][256]; };
+  ... p->S[1][i] ...
+
+the offset is ((sizetype) i + 256) * 4.  The MULT_EXPR EXPAND_SUM path
+then forces i + 256 into a register:
+
+  (set (reg 109) (plus (reg 107) (const_int 256)))
+  (mem (plus (mult (reg 109) (const_int 4)) (reg p)))
+
+The constant is now part of the index, so it cannot go into the
+displacement or the base of the address, and the add stays in loops
+even when p is loop invariant.
+
+This patch makes the EXPAND_SUM path distribute the multiplication over
+a constant addend of the first operand.  The offset is now
+
+  (plus (mult (reg 107) (const_int 4)) (const_int 1024))
+
+and offset_address gets the constant as a separate term.  The tree
+form, and so all other users of get_inner_reference, do not change.
+
+X * C1 can wrap in ptr_mode.  When ptr_mode is narrower than Pmode,
+convert_memory_address moves the extension past a constant addend, so
+an index that wraps to a small value would give an address 4 GiB too
+far (x32 with -maddress-mode=long, aarch64 -mabi=ilp32).  The change
+therefore applies only when ptr_mode is Pmode.
+
+On x86_64 the constant now goes into the displacement at expand time.
+In the -O2 assembly of gcc.c-torture three files change, each with one
+add less or a simpler lea.  For example in pr41463.c an addq $6 to
+the index goes away and the two accesses use a displacement of 48.
+
+Targets that have a scaled index but no displacement with it, such as
+AArch64, need the follow-up change to offset_address.
+
+Bootstrapped and tested on aarch64-linux-gnu and x86_64-linux-gnu.
+Ok for trunk?
+Thanks,
+Kyrill
+
+	PR rtl-optimization/128851
+
+gcc/ChangeLog:
+
+	* expr.cc (expand_expr_real_2) <case MULT_EXPR>: For EXPAND_SUM,
+	return (plus (mult X C1) C2) when the first operand expands to
+	X plus a constant and ptr_mode is Pmode.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.dg/pr128851.c: New test.
+	* gcc.dg/torture/pr128851.c: New test.
+	* gcc.target/i386/pr128851.c: New test.
+
+Signed-off-by: Kyrylo Tkachov <ktkachov@nvidia.com>
+---
+ gcc/expr.cc                              |  25 ++++-
+ gcc/testsuite/gcc.dg/pr128851.c          |  15 +++
+ gcc/testsuite/gcc.dg/torture/pr128851.c  | 136 +++++++++++++++++++++++
+ gcc/testsuite/gcc.target/i386/pr128851.c |  22 ++++
+ 4 files changed, 196 insertions(+), 2 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/pr128851.c
+ create mode 100644 gcc/testsuite/gcc.dg/torture/pr128851.c
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr128851.c
+
+diff --git a/gcc/expr.cc b/gcc/expr.cc
+index d250b669d54..cec70bba1fe 100644
+--- a/gcc/expr.cc
++++ b/gcc/expr.cc
+@@ -10593,7 +10593,14 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
+ 	std::swap (treeop0, treeop1);
+ 
+       /* Attempt to return something suitable for generating an
+-	 indexed address, for machines that support that.  */
++	 indexed address, for machines that support that.  The result
++	 is (mult X C1), or (plus (mult X C1) C2) when the first operand
++	 expands to X plus a constant.  Keeping C2 out of the
++	 multiplication lets it become part of the base or displacement
++	 of the address.  X * C1 can wrap in ptr_mode, and the extension
++	 to Pmode moves past a constant addend (see
++	 convert_memory_address_addr_space), so do this only when
++	 ptr_mode is Pmode.  */
+ 
+       if (modifier == EXPAND_SUM && mode == ptr_mode
+ 	  && tree_fits_shwi_p (treeop1))
+@@ -10603,6 +10610,12 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
+ 	  op0 = expand_expr (treeop0, subtarget, VOIDmode,
+ 			     EXPAND_SUM);
+ 
++	  poly_int64 addend = 0;
++	  if (ptr_mode == Pmode
++	      && GET_CODE (op0) == PLUS
++	      && poly_int_rtx_p (XEXP (op0, 1), &addend))
++	    op0 = XEXP (op0, 0);
++
+ 	  if (!REG_P (op0))
+ 	    op0 = force_operand (op0, NULL_RTX);
+ 	  if (!REG_P (op0))
+@@ -10610,7 +10623,15 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
+ 
+ 	  op1 = gen_int_mode (tree_to_shwi (exp1),
+ 			      TYPE_MODE (TREE_TYPE (exp1)));
+-	  return REDUCE_BIT_FIELD (gen_rtx_MULT (mode, op0, op1));
++	  rtx res = gen_rtx_MULT (mode, op0, op1);
++	  if (maybe_ne (addend, 0))
++	    {
++	      rtx scaled = simplify_gen_binary (MULT, mode,
++						gen_int_mode (addend, mode),
++						op1);
++	      res = simplify_gen_binary (PLUS, mode, res, scaled);
++	    }
++	  return REDUCE_BIT_FIELD (res);
+ 	}
+ 
+       if (modifier == EXPAND_STACK_PARM)
+diff --git a/gcc/testsuite/gcc.dg/pr128851.c b/gcc/testsuite/gcc.dg/pr128851.c
+new file mode 100644
+index 00000000000..f2b5f7c7e8e
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/pr128851.c
+@@ -0,0 +1,15 @@
++/* PR rtl-optimization/128851 */
++/* { dg-do compile { target lp64 } } */
++/* { dg-options "-O2 -fdump-rtl-expand" } */
++
++struct s { unsigned int head[4]; unsigned int tab[4][256]; };
++
++unsigned int
++f (struct s *p, unsigned long i)
++{
++  return p->tab[1][i];
++}
++
++/* The address is P + 1040 + I * 4, not P + (I + 260) * 4.  */
++/* { dg-final { scan-rtl-dump {\(const_int 1040 } "expand" } } */
++/* { dg-final { scan-rtl-dump-not {\(const_int 260 } "expand" } } */
+diff --git a/gcc/testsuite/gcc.dg/torture/pr128851.c b/gcc/testsuite/gcc.dg/torture/pr128851.c
+new file mode 100644
+index 00000000000..a052813f5b6
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr128851.c
+@@ -0,0 +1,136 @@
++/* PR rtl-optimization/128851 */
++/* { dg-do run } */
++/* { dg-require-effective-target int32plus } */
++
++struct s
++{
++  unsigned int head[5];
++  unsigned int tab[4][64];
++  unsigned char bytes[4][16];
++  unsigned short halves[2][8];
++  unsigned long long wide[2][8];
++};
++
++struct t
++{
++  unsigned int n;
++  unsigned int tab[2][8];
++};
++
++struct s v;
++struct t w;
++
++#define CHECK(NAME, TYPE, EXPR)				\
++  __attribute__ ((noipa)) unsigned long long		\
++  NAME (struct s *p, TYPE i)				\
++  {							\
++    return EXPR;					\
++  }
++
++CHECK (pos_ul, unsigned long, p->tab[1][i])
++CHECK (pos_int, int, p->tab[2][i])
++CHECK (pos_uint, unsigned int, p->tab[3][i])
++CHECK (neg_ul, unsigned long, p->tab[2][i - 70])
++CHECK (neg_int, int, p->tab[2][i - 70])
++CHECK (neg_uint, unsigned int, p->tab[2][i - 70])
++CHECK (neg_total, unsigned long, p->tab[0][i - 10])
++CHECK (wrap_uint, unsigned int, p->tab[1][i + 0xfffffff0u])
++CHECK (wrap_ul, unsigned long, p->tab[1][i + -16ul])
++CHECK (byte_ul, unsigned long, p->bytes[3][i + 2])
++CHECK (byte_uchar, unsigned char, p->bytes[2][(unsigned char) (i + 250)])
++CHECK (half_int, int, p->halves[1][i + 1])
++CHECK (wide_long, long, p->wide[1][i - 3])
++
++__attribute__ ((noipa)) unsigned int
++small_field (struct t *p, unsigned long i)
++{
++  return p->tab[1][i];
++}
++
++__attribute__ ((noipa)) unsigned int
++global_ul (unsigned long i)
++{
++  return v.tab[3][i + 1];
++}
++
++__attribute__ ((noipa)) long long
++wrap_ll (long long *p, unsigned int i)
++{
++  return p[i + 0x0c000000u];
++}
++
++__attribute__ ((noipa)) void
++store (struct s *p, long i, unsigned int x)
++{
++  p->tab[3][i - 5] = x;
++}
++
++__attribute__ ((noipa)) unsigned int
++loop (const struct s *p, unsigned int x, int n)
++{
++  for (int i = 0; i < n; i++)
++    x = (p->tab[1][x & 63] ^ p->tab[2][(x >> 8) & 63]) + p->tab[3][(x >> 16) & 63];
++  return x;
++}
++
++__attribute__ ((noipa)) unsigned int
++local (unsigned int x, int n)
++{
++  unsigned int t[4][64];
++  for (int i = 0; i < 4; i++)
++    for (int j = 0; j < 64; j++)
++      t[i][j] = i * 1000 + j;
++  for (int i = 0; i < n; i++)
++    x = (t[1][x & 63] ^ t[2][(x >> 8) & 63]) + t[3][(x >> 16) & 63];
++  return x;
++}
++
++int
++main (void)
++{
++  for (int i = 0; i < 4; i++)
++    {
++      for (int j = 0; j < 64; j++)
++	v.tab[i][j] = i * 1000 + j;
++      for (int j = 0; j < 16; j++)
++	v.bytes[i][j] = i * 16 + j;
++    }
++  for (int i = 0; i < 2; i++)
++    for (int j = 0; j < 8; j++)
++      {
++	v.halves[i][j] = i * 10 + j;
++	v.wide[i][j] = i * 100 + j;
++	w.tab[i][j] = i * 8 + j;
++      }
++
++  if (pos_ul (&v, 7) != 1007
++      || pos_int (&v, 63) != 2063
++      || pos_uint (&v, 9) != 3009
++      || neg_ul (&v, 71) != 2001
++      || neg_int (&v, 75) != 2005
++      || neg_uint (&v, 133) != 2063
++      || neg_total (&v, 10) != 0
++      || neg_total (&v, 73) != 63
++      || wrap_uint (&v, 20) != 1004
++      || wrap_ul (&v, 16) != 1000
++      || byte_ul (&v, 3) != 53
++      || byte_uchar (&v, 9) != 35
++      || half_int (&v, 5) != 16
++      || wide_long (&v, 4) != 101
++      || small_field (&w, 3) != 11
++      || global_ul (62) != 3063
++      || wrap_ll ((long long *) v.wide[1], 0xf4000003u) != 103)
++    __builtin_abort ();
++
++  unsigned int x = 0x12345678, y = x;
++  for (int i = 0; i < 10; i++)
++    y = (v.tab[1][y & 63] ^ v.tab[2][(y >> 8) & 63]) + v.tab[3][(y >> 16) & 63];
++  if (loop (&v, x, 10) != y || local (x, 10) != y)
++    __builtin_abort ();
++
++  store (&v, 5, 42);
++  store (&v, 68, 43);
++  if (v.tab[3][0] != 42 || v.tab[3][63] != 43)
++    __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/testsuite/gcc.target/i386/pr128851.c b/gcc/testsuite/gcc.target/i386/pr128851.c
+new file mode 100644
+index 00000000000..24ddb11d0c5
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr128851.c
+@@ -0,0 +1,22 @@
++/* PR rtl-optimization/128851 */
++/* { dg-do compile { target lp64 } } */
++/* { dg-options "-O2 -masm=att" } */
++
++struct s { unsigned int head[4]; unsigned int tab[4][256]; };
++
++unsigned int
++load_field (struct s *p, unsigned long i)
++{
++  return p->tab[1][i];
++}
++
++void
++store_field (struct s *p, unsigned long i, unsigned int v)
++{
++  p->tab[2][i] = v;
++}
++
++/* The constant offset is the displacement of the address.  */
++/* { dg-final { scan-assembler {\tmovl\t1040\(%r[a-z0-9]+,%r[a-z0-9]+,4\), %eax} } } */
++/* { dg-final { scan-assembler {\tmovl\t%[a-z0-9]+, 2064\(%r[a-z0-9]+,%r[a-z0-9]+,4\)} } } */
++/* { dg-final { scan-assembler-not {\t(add|lea)} } } */
+-- 
+2.54.0 (Apple Git-157)
+
+
+
+
+From: Kyrylo Tkachov <ktkachov@nvidia.com>
+
+On AArch64 a table lookup like the Blowfish round in bcrypt
+
+  struct s { unsigned S[4][256]; };
+  for (...)
+    x = p->S[1][x & 255];
+
+compiles to
+
+  .L3:
+	and	x1, x1, 255
+	add	w1, w1, 256
+	ldr	w1, [x0, x1, lsl 2]
+
+AArch64 has [base, index, lsl 2] but no displacement with a scaled
+index.  The address p + 1024 + idx * 4 is not valid, and after the
+previous patch the legitimizer makes (p + idx * 4) + 1024.  Both forms
+have an add that depends on the index, so it stays in the loop.
+
+offset_address knows which part of the address is the base and which
+part is the variable offset.  With this patch, when ADDR + OFFSET is
+not a valid address but a base register plus the variable part of
+OFFSET is, offset_address puts ADDR plus the constant part of OFFSET
+in a new pointer register and indexes it with the variable part:
+
+  (set (reg 110) (plus (reg p) (const_int 1024)))
+  (mem (plus (mult (reg 107) (const_int 4)) (reg 110)))
+
+The new base does not depend on the index.  CSE shares it and PRE
+moves it out of the loop:
+
+	add	x0, x0, 1024
+  .L3:
+	and	x1, x1, 255
+	ldr	w1, [x0, x1, lsl 2]
+
+Some targets, such as Thumb-1, have reg + reg but no scaled index and
+only short displacements.  There the base + scaled index form is not
+valid either.  If the index is scaled by the size of the access and
+the base is not a valid address by itself, offset_address also tries
+the index in a register.  For the loop above with S at offset 72,
+the previous patch gives this Thumb-1 loop:
+
+  .L3:
+	movs	r5, #137
+	ands	r1, r4
+	lsls	r1, r1, #2
+	adds	r1, r0, r1
+	lsls	r5, r5, #3
+	ldr	r1, [r1, r5]
+
+With this patch the base is set up before the loop:
+
+	movs	r4, #137
+	lsls	r4, r4, #3
+	adds	r0, r0, r4
+	...
+  .L3:
+	ands	r1, r4
+	lsls	r1, r1, #2
+	ldr	r1, [r0, r1]
+
+The decisions use only the target's legitimate address check.
+offset_address checks the new forms with new pseudo registers and
+emits code to set them only for a valid form.  The base is a pointer
+register only when ptr_mode is Pmode, because the base need not point
+into an object.
+Targets with a displacement for the indexed form, such as x86, keep
+the current code when optimizing.  The rule applies the same way when the constant
+comes from the base of the reference (a field offset or a symbol).
+PR57540 proposed a similar change to offset_address with no check of
+the target's address forms.
+
+Evaluation:
+- bcrypt key schedule reproducer: -17.2% instructions.  Cycles -9.4%
+  on an NVIDIA Vera (Olympus) core.
+- SPEC CPU 2026 rate at -O2 on Vera, run time: geomean -0.1%,
+  729.abc_r -1.6%, no benchmark slower by more than 0.7%.  Total .text
+  -0.01% at -O2 and -O3.
+- With cross compilers, the instructions in loops of a set of table
+  lookup tests go down at -O2 by 14% for Thumb-1, 10% for A32 and
+  11% for hppa.
+
+With this patch, offset_address puts 256 + 768 of the struct field
+address in gcc.target/arm/split-const-offset-2.c in a base register.
+Later passes fold this to a move of 1024, so combine does not see the
+address that the test checks.  The code keeps the same number of
+instructions.  The test now indexes an array at a constant address.
+Combine forms (plus (mult X 4) (const_int 1024)) for it and must keep
+1024 in the address.
+
+Bootstrapped and tested on aarch64-linux-gnu and x86_64-linux-gnu.
+Ok for trunk?
+Thanks,
+Kyrill
+
+	PR rtl-optimization/128851
+
+gcc/ChangeLog:
+
+	* emit-rtl.cc (emit_move_or_compute): New function.
+	(offset_address): If the address is not valid but a base
+	register plus the variable part of OFFSET is, put ADDR and the
+	constant part of OFFSET in a new base register.  If the variable
+	part is scaled by the size of the access and the base is not a
+	valid address, also try the variable part in a register.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.target/aarch64/pr128851-1.c: New test.
+	* gcc.target/aarch64/pr128851-2.c: New test.
+	* gcc.target/aarch64/pr128851-3.c: New test.
+	* gcc.target/aarch64/pr128851-4.c: New test.
+	* gcc.target/arm/pr128851.c: New test.
+	* gcc.target/arm/split-const-offset-2.c: Index an array at a
+	constant address instead of a struct field.
+
+Signed-off-by: Kyrylo Tkachov <ktkachov@nvidia.com>
+---
+ gcc/emit-rtl.cc                               | 76 +++++++++++++++++--
+ gcc/testsuite/gcc.target/aarch64/pr128851-1.c | 70 +++++++++++++++++
+ gcc/testsuite/gcc.target/aarch64/pr128851-2.c | 23 ++++++
+ gcc/testsuite/gcc.target/aarch64/pr128851-3.c | 31 ++++++++
+ gcc/testsuite/gcc.target/aarch64/pr128851-4.c | 26 +++++++
+ gcc/testsuite/gcc.target/arm/pr128851.c       | 42 ++++++++++
+ .../gcc.target/arm/split-const-offset-2.c     |  6 +-
+ 7 files changed, 267 insertions(+), 7 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.target/aarch64/pr128851-1.c
+ create mode 100644 gcc/testsuite/gcc.target/aarch64/pr128851-2.c
+ create mode 100644 gcc/testsuite/gcc.target/aarch64/pr128851-3.c
+ create mode 100644 gcc/testsuite/gcc.target/aarch64/pr128851-4.c
+ create mode 100644 gcc/testsuite/gcc.target/arm/pr128851.c
+
+diff --git a/gcc/emit-rtl.cc b/gcc/emit-rtl.cc
+index e42359938d8..886907be546 100644
+--- a/gcc/emit-rtl.cc
++++ b/gcc/emit-rtl.cc
+@@ -2556,6 +2556,19 @@ adjust_automodify_address_1 (rtx memref, machine_mode mode, rtx addr,
+   return adjust_address_1 (memref, mode, offset, validate, 0, 0, 0);
+ }
+ 
++/* Emit code to set register REG to VALUE, which can contain additions
++   and multiplications.  Do nothing if VALUE is REG.  */
++
++static void
++emit_move_or_compute (rtx reg, rtx value)
++{
++  if (value == reg)
++    return;
++  rtx tem = force_operand (value, reg);
++  if (tem != reg)
++    emit_move_insn (reg, tem);
++}
++
+ /* Return a memory reference like MEMREF, but whose address is changed by
+    adding OFFSET, an RTX, to it.  POW2 is the highest power of two factor
+    known to be in OFFSET (possibly 1).  */
+@@ -2579,12 +2592,65 @@ offset_address (rtx memref, rtx offset, unsigned HOST_WIDE_INT pow2)
+      This stuff is fragile, and is yet another example of why it is
+      bad to expose PIC machinery too early.  */
+   if (! memory_address_addr_space_p (GET_MODE (memref), new_rtx,
+-				     attrs.addrspace)
+-      && GET_CODE (addr) == PLUS
+-      && XEXP (addr, 0) == pic_offset_table_rtx)
++				     attrs.addrspace))
+     {
+-      addr = force_reg (GET_MODE (addr), addr);
+-      new_rtx = simplify_gen_binary (PLUS, address_mode, addr, offset);
++      poly_int64 const_offset;
++      rtx index = strip_offset (offset, &const_offset);
++      if (GET_CODE (addr) == PLUS
++	  && XEXP (addr, 0) == pic_offset_table_rtx)
++	{
++	  addr = force_reg (GET_MODE (addr), addr);
++	  new_rtx = simplify_gen_binary (PLUS, address_mode, addr, offset);
++	}
++      /* Otherwise try to put ADDR and the constant part of OFFSET in a
++	 base register and to index it with the rest of OFFSET.  The base
++	 does not depend on the index, so accesses can share it and it can
++	 be hoisted out of loops.  */
++      else if (!CONSTANT_P (offset)
++	       && (!REG_P (addr) || maybe_ne (const_offset, 0)))
++	{
++	  machine_mode mode = GET_MODE (memref);
++	  rtx base = plus_constant (address_mode, addr, const_offset);
++	  /* Check the address with new registers before emitting code
++	     to set them.  */
++	  rtx base_reg = REG_P (base) ? base : gen_reg_rtx (address_mode);
++	  /* BASE need not point into an object.  REG_POINTER also says
++	     that the bits above ptr_mode are an extension of a pointer
++	     (see nonzero_bits), so mark BASE only if ptr_mode is Pmode.  */
++	  if (base_reg != base && ptr_mode == Pmode)
++	    {
++	      unsigned HOST_WIDE_INT align = MEM_ALIGN (memref);
++	      if (maybe_ne (const_offset, 0))
++		align = MIN (align,
++			     known_alignment (poly_uint64 (const_offset))
++			     * BITS_PER_UNIT);
++	      mark_reg_pointer (base_reg, align);
++	    }
++	  rtx index_reg = index;
++	  rtx base_addr = simplify_gen_binary (PLUS, address_mode, base_reg,
++					       index);
++	  /* An INDEX scaled by the size of the access selects an element
++	     of the array at BASE.  If the target has no scaled index and
++	     BASE is not a valid address, BASE needs instructions of its
++	     own.  Keep it in a register and take the index from a
++	     register.  */
++	  if (!memory_address_addr_space_p (mode, base_addr, attrs.addrspace)
++	      && GET_CODE (index) == MULT
++	      && CONST_INT_P (XEXP (index, 1))
++	      && known_eq (GET_MODE_SIZE (mode), UINTVAL (XEXP (index, 1)))
++	      && !memory_address_addr_space_p (mode, base, attrs.addrspace))
++	    {
++	      index_reg = gen_reg_rtx (address_mode);
++	      base_addr = simplify_gen_binary (PLUS, address_mode, base_reg,
++					       index_reg);
++	    }
++	  if (memory_address_addr_space_p (mode, base_addr, attrs.addrspace))
++	    {
++	      emit_move_or_compute (base_reg, base);
++	      emit_move_or_compute (index_reg, index);
++	      new_rtx = base_addr;
++	    }
++	}
+     }
+ 
+   update_temp_slot_address (XEXP (memref, 0), new_rtx);
+diff --git a/gcc/testsuite/gcc.target/aarch64/pr128851-1.c b/gcc/testsuite/gcc.target/aarch64/pr128851-1.c
+new file mode 100644
+index 00000000000..7786e4f9196
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/aarch64/pr128851-1.c
+@@ -0,0 +1,70 @@
++/* PR rtl-optimization/128851 */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-options "-O2" } */
++/* { dg-final { check-function-bodies "**" "" "" } } */
++
++struct s { unsigned int head[4]; unsigned int tab[4][256]; };
++struct b { char head[32]; unsigned char tab[256]; };
++
++/*
++** load_field:
++**	add	x0, x0, 1040
++**	ldr	w0, \[x0, x1, lsl 2\]
++**	ret
++*/
++unsigned int
++load_field (struct s *p, unsigned long i)
++{
++  return p->tab[1][i];
++}
++
++/*
++** store_field:
++**	add	x0, x0, 2064
++**	str	w2, \[x0, x1, lsl 2\]
++**	ret
++*/
++void
++store_field (struct s *p, unsigned long i, unsigned int v)
++{
++  p->tab[2][i] = v;
++}
++
++/*
++** load_sext:
++**	add	x0, x0, 16
++**	ldr	w0, \[x0, w1, sxtw 2\]
++**	ret
++*/
++unsigned int
++load_sext (struct s *p, int i)
++{
++  return p->tab[0][i];
++}
++
++/*
++** load_byte:
++**	add	x0, x0, 32
++**	ldrb	w0, \[x0, x1\]
++**	ret
++*/
++unsigned int
++load_byte (struct b *p, unsigned long i)
++{
++  return p->tab[i];
++}
++
++/* The scale of the index is not the size of the access.  The constant
++   stays a displacement.  */
++/*
++** load_mismatch:
++**	add	x1, x0, x1, lsl 2
++**	ldrb	w0, \[x1, 1040\]
++**	ret
++*/
++unsigned int
++load_mismatch (struct s *p, unsigned long i)
++{
++  return *(unsigned char *) &p->tab[1][i];
++}
+diff --git a/gcc/testsuite/gcc.target/aarch64/pr128851-2.c b/gcc/testsuite/gcc.target/aarch64/pr128851-2.c
+new file mode 100644
+index 00000000000..a6c4091c71f
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/aarch64/pr128851-2.c
+@@ -0,0 +1,23 @@
++/* PR rtl-optimization/128851 */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-options "-O2" } */
++
++struct s { unsigned int tab[4][256]; };
++
++unsigned int
++f (const struct s *p, unsigned int x, unsigned int n)
++{
++  for (unsigned int i = 0; i < n; ++i)
++    x = (p->tab[1][x & 255] ^ p->tab[2][(x >> 8) & 255])
++	+ p->tab[3][(x >> 16) & 255];
++  return x;
++}
++
++/* The table addresses are loop invariant.  The loop has no additions
++   of the table offsets to the indexes.  */
++/* { dg-final { scan-assembler-times {\tadd\tx[0-9]+, x[0-9]+, 1024\n} 1 } } */
++/* { dg-final { scan-assembler-times {\tadd\tx[0-9]+, x[0-9]+, 2048\n} 1 } } */
++/* { dg-final { scan-assembler-times {\tadd\tx[0-9]+, x[0-9]+, 3072\n} 1 } } */
++/* { dg-final { scan-assembler-not {\tadd\tw[0-9]+, w[0-9]+, (256|512|768)\n} } } */
++/* { dg-final { scan-assembler-times {\tldr\tw[0-9]+, \[x[0-9]+, x[0-9]+, lsl 2\]} 3 } } */
+diff --git a/gcc/testsuite/gcc.target/aarch64/pr128851-3.c b/gcc/testsuite/gcc.target/aarch64/pr128851-3.c
+new file mode 100644
+index 00000000000..c9a7124dc1a
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/aarch64/pr128851-3.c
+@@ -0,0 +1,31 @@
++/* PR rtl-optimization/128851 */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-options "-O2" } */
++
++/* The constant part of the address comes from the field offset, which
++   is in the base of the reference, or from a global symbol.  */
++
++struct a { unsigned int n; unsigned int tab[256]; };
++unsigned int g[4][256];
++
++unsigned int
++field (const struct a *p, unsigned int x, unsigned int n)
++{
++  for (unsigned int i = 0; i < n; ++i)
++    x = p->tab[(x >> 16) & 255];
++  return x;
++}
++
++unsigned int
++global (unsigned int x, unsigned int n)
++{
++  for (unsigned int i = 0; i < n; ++i)
++    x = g[1][(x >> 16) & 255];
++  return x;
++}
++
++/* { dg-final { scan-assembler-times {\tadd\tx[0-9]+, x[0-9]+, 4\n} 1 } } */
++/* { dg-final { scan-assembler-not {\tldr\tw[0-9]+, \[x[0-9]+, 4\]} } } */
++/* { dg-final { scan-assembler-not {\tadd\tw[0-9]+, w[0-9]+, 256\n} } } */
++/* { dg-final { scan-assembler-times {\tldr\tw[0-9]+, \[x[0-9]+, x[0-9]+, lsl 2\]} 2 } } */
+diff --git a/gcc/testsuite/gcc.target/aarch64/pr128851-4.c b/gcc/testsuite/gcc.target/aarch64/pr128851-4.c
+new file mode 100644
+index 00000000000..ee238d781ba
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/aarch64/pr128851-4.c
+@@ -0,0 +1,26 @@
++/* PR rtl-optimization/128851 */
++/* { dg-do compile } */
++/* { dg-require-effective-target lp64 } */
++/* { dg-options "-O2" } */
++
++/* The functions have no return value and no SSA names other than the
++   parameters, so the index (the first parameter) is in the first pseudo
++   register.  Check that the address is a new base plus the index.  */
++
++struct b { unsigned char tab[4][256]; };
++struct b g;
++
++void
++store_field (long i, struct b *p, unsigned char v)
++{
++  p->tab[2][i] = v;
++}
++
++void
++store_global (long i, unsigned char v)
++{
++  g.tab[3][i] = v;
++}
++
++/* { dg-final { scan-assembler-times {\tstrb\tw[0-9]+, \[x[0-9]+, x[0-9]+\]} 2 } } */
++/* { dg-final { scan-assembler-not {\tstrb\tw[0-9]+, \[x[0-9]+, (512|768)\]} } } */
+diff --git a/gcc/testsuite/gcc.target/arm/pr128851.c b/gcc/testsuite/gcc.target/arm/pr128851.c
+new file mode 100644
+index 00000000000..a9ef6a14e46
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/arm/pr128851.c
+@@ -0,0 +1,42 @@
++/* PR rtl-optimization/128851 */
++/* { dg-do compile } */
++/* { dg-require-effective-target arm_arch_v6m_ok } */
++/* { dg-require-effective-target nonpic } */
++/* { dg-skip-if "-mpure-code has no literal pool" { *-*-* } { "-mpure-code" } } */
++/* { dg-options "-O2 -fdump-rtl-expand" } */
++/* { dg-add-options arm_arch_v6m } */
++
++/* Thumb-1 has no scaled index and the row offsets are not valid
++   displacements.  The row address is the base register and the scaled
++   index is the other register, so the row address is loop invariant.  */
++
++struct ctx { unsigned int P[18]; unsigned int S[4][256]; };
++unsigned int g[4][256];
++
++unsigned int
++field (const struct ctx *p, unsigned int x, int n)
++{
++  for (int i = 0; i < n; i++)
++    x = p->S[1][x & 255];
++  return x;
++}
++
++unsigned int
++global (unsigned int x, int n)
++{
++  for (int i = 0; i < n; i++)
++    x = g[1][x & 255];
++  return x;
++}
++
++unsigned int
++two (const struct ctx *p, unsigned int i, unsigned int j)
++{
++  return p->S[1][i] + p->S[1][j];
++}
++
++/* { dg-final { scan-rtl-dump {\(plus:SI \(reg/v/f:SI [0-9]+ \[ p \]\)\s+\(const_int 1096 } "expand" } } */
++/* { dg-final { scan-assembler-times {\tldr\tr[0-7], \[r[0-7], r[0-7]\]\n} 4 } } */
++/* { dg-final { scan-assembler-times {\tadds\tr[0-7], r[0-7], r[0-7]\n} 3 } } */
++/* { dg-final { scan-assembler {\.word\tg\+1024\n} } } */
++/* { dg-final { scan-assembler-not {\tmovs\tr[0-7], #128\n} } } */
+diff --git a/gcc/testsuite/gcc.target/arm/split-const-offset-2.c b/gcc/testsuite/gcc.target/arm/split-const-offset-2.c
+index 1bbbdf292e3..3090fbb703d 100644
+--- a/gcc/testsuite/gcc.target/arm/split-const-offset-2.c
++++ b/gcc/testsuite/gcc.target/arm/split-const-offset-2.c
+@@ -5,7 +5,9 @@
+ /* { dg-add-options check_function_bodies } */
+ /* { dg-final { check-function-bodies "**" "" } } */
+ 
+-struct s { char pad[0x300]; unsigned int t[256]; };
++/* Combine forms the address (plus (mult X 4) (const_int 1024)) from
++   256 + (X + 192) * 4.  The address is not valid, but 1024 is a valid
++   offset from a register, so combine computes (mult X 4) separately.  */
+ 
+ /*
+ ** st:
+@@ -16,5 +18,5 @@ struct s { char pad[0x300]; unsigned int t[256]; };
+ void
+ st (unsigned char *q, unsigned int v)
+ {
+-  ((volatile struct s *) 0x100)->t[*q] = v;
++  ((volatile unsigned int *) 0x100)[*q + 192] = v;
+ }
+-- 
+2.54.0 (Apple Git-157)
+
+
