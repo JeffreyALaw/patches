@@ -3,4 +3,5 @@
 # reset.  
 sh4-linux-gnu
 riscv64-k1-linux-gnu
+riscv64-linux-gnu
 arm-linux-gnueabihf
