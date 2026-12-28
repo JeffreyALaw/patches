@@ -1,0 +1,82 @@
+diff --git a/gcc/match-sat-alu.pd b/gcc/match-sat-alu.pd
+index 3defb83b6b8..d4fe054121a 100644
+--- a/gcc/match-sat-alu.pd
++++ b/gcc/match-sat-alu.pd
+@@ -560,6 +560,39 @@ along with GCC; see the file COPYING3.  If not see
+     (if (types_match (type, @0)
+ 	 && wi::eq_p (sum, wi::max_value (precision, SIGNED))))))
+ 
++ (match (signed_integer_sat_add @0 @1)
++  /* T SUM = (T)((UT)X + (UT)-1);
++     SAT_S_ADD = (X == MIN) ? MIN : SUM  */
++  (convert (cond^ (eq @0 min_value)
++	 INTEGER_CST@2
++	 (plus (nop_convert @0) integer_all_onesp@1)))
++  (with
++   {
++    unsigned precision = TYPE_PRECISION (type);
++    wide_int c1 = wi::to_wide (@1);
++    wide_int c2 = wi::to_wide (@2);
++    wide_int sum = wi::add (c1, c2);
++   }
++   /* The outer conversion must not change the type of X.  */
++   (if (types_match (type, @0)
++	&& wi::eq_p (sum, wi::max_value (precision, SIGNED))))))
++ (match (signed_integer_sat_add @0 @1)
++  /* T SUM = (T)((UT)X + (UT)-1);
++     SAT_S_ADD = (X != MIN) ? SUM : MIN  */
++  (convert (cond^ (ne @0 min_value)
++	 (plus (nop_convert @0) integer_all_onesp@1)
++	 INTEGER_CST@2))
++  (with
++   {
++    unsigned precision = TYPE_PRECISION (type);
++    wide_int c1 = wi::to_wide (@1);
++    wide_int c2 = wi::to_wide (@2);
++    wide_int sum = wi::add (c1, c2);
++   }
++   /* The outer conversion must not change the type of X.  */
++   (if (types_match (type, @0)
++	&& wi::eq_p (sum, wi::max_value (precision, SIGNED))))))
++
+ (match (signed_integer_sat_add @0 @1)
+   /* T SUM = (T)((UT)X + (UT)IMM)
+      SAT_S_ADD = (X ^ SUM) < 0 && (X ^ IMM) >= 0 ? (-(T)(X < 0) ^ MAX) : SUM  */
+diff --git a/gcc/testsuite/gcc.target/riscv/sat/pr127985.c b/gcc/testsuite/gcc.target/riscv/sat/pr127985.c
+new file mode 100644
+index 00000000000..235e84c4cc4
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/riscv/sat/pr127985.c
+@@ -0,0 +1,32 @@
++/* PR tree-optimization/127985 */
++/* { dg-do compile } */
++/* { dg-options "-O2 -march=rv64gc -mabi=lp64d -fdump-tree-optimized" } */
++
++#include <stdint-gcc.h>
++
++#define DEF_SAT_DEC_EQ(T, UT, MIN) \
++T __attribute__((noinline)) \
++sat_dec_eq_##T (T x) \
++{ \
++  return x == (MIN) ? (MIN) : (T)((UT)x + (UT)-1); \
++}
++
++#define DEF_SAT_DEC_NE(T, UT, MIN) \
++T __attribute__((noinline)) \
++sat_dec_ne_##T (T x) \
++{ \
++  return x != (MIN) ? (T)((UT)x + (UT)-1) : (MIN); \
++}
++
++DEF_SAT_DEC_EQ (int8_t,  uint8_t,  INT8_MIN)
++DEF_SAT_DEC_EQ (int16_t, uint16_t, INT16_MIN)
++DEF_SAT_DEC_EQ (int32_t, uint32_t, INT32_MIN)
++DEF_SAT_DEC_EQ (int64_t, uint64_t, INT64_MIN)
++
++DEF_SAT_DEC_NE (int8_t,  uint8_t,  INT8_MIN)
++DEF_SAT_DEC_NE (int16_t, uint16_t, INT16_MIN)
++DEF_SAT_DEC_NE (int32_t, uint32_t, INT32_MIN)
++DEF_SAT_DEC_NE (int64_t, uint64_t, INT64_MIN)
++
++/* { dg-final { scan-tree-dump-times ".SAT_ADD " 8 "optimized" } } */
++/* { dg-final { scan-assembler-not "\.L\[0-9\]+" } } */
