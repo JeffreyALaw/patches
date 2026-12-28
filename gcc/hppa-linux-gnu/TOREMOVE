@@ -46,3 +46,5 @@ libstdc++-v3/testsuite/21_strings/basic_string/modifiers/insert/insert_range.cc
 libstdc++-v3/testsuite/21_strings/basic_string/modifiers/replace/replace_with_range.cc
 libstdc++-v3/testsuite/23_containers/deque/modifiers/append_range.cc
 libstdc++-v3/testsuite/23_containers/deque/modifiers/insert/insert_range.cc
+
+gcc/testsuite/gfortran.dg/coarray/lock_1.f90
