@@ -1,0 +1,48 @@
+diff --git a/gcc/config/riscv/riscv-vsetvl.cc b/gcc/config/riscv/riscv-vsetvl.cc
+index 07bbb5d15da..273dfa60a37 100644
+--- a/gcc/config/riscv/riscv-vsetvl.cc
++++ b/gcc/config/riscv/riscv-vsetvl.cc
+@@ -3193,8 +3193,18 @@ pre_vsetvl::fuse_local_vsetvl_info ()
+ 		      curr_info.dump (dump_file, "        ");
+ 		    }
+ 		  m_dem.merge (prev_info, curr_info);
++
++		  /* If we fuse and the current, to be deleted vsetvl has uses
++		     of its VL as AVL operand in other vsetvls those will be
++		     orphaned.  Therefore only delete if that's not the case.  */
++		  rtx cur_dest = curr_info.has_vl ()
++		    ? curr_info.get_vl ()
++		    : NULL_RTX;
++
+ 		  if (!curr_info.vl_used_by_non_rvv_insn_p ()
+-		      && vsetvl_insn_p (curr_info.get_insn ()->rtl ()))
++		      && vsetvl_insn_p (curr_info.get_insn ()->rtl ())
++		      && !reg_single_use_in_avl (curr_info.get_insn (),
++						 cur_dest))
+ 		    m_delete_list.safe_push (curr_info);
+ 		  if (curr_info.get_read_vl_insn ())
+ 		    prev_info.set_read_vl_insn (curr_info.get_read_vl_insn ());
+diff --git a/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr129391.c b/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr129391.c
+new file mode 100644
+index 00000000000..cd20b0f4dea
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/riscv/rvv/vsetvl/pr129391.c
+@@ -0,0 +1,18 @@
++/* { dg-do compile } */
++/* { dg-options "-march=rv64gcv -mabi=lp64d -O2" } */
++/* { dg-skip-if "" { *-*-* } { "-flto" } } */
++
++#include <riscv_vector.h>
++
++void
++phase4 (long *out, const long *in, unsigned long n)
++{
++  vint32m1_t x = __riscv_vle32_v_i32m1 ((const int *) in, n);
++  __riscv_vse32_v_i32m1 ((int *) out, x, n);
++
++  unsigned long vl = __riscv_vsetvl_e64m2 (n);
++  vint64m2_t y = __riscv_vle64_v_i64m2 (in, vl);
++  __riscv_vse64_v_i64m2 (out, y, vl);
++}
++
++/* { dg-final { scan-assembler {vsetvli\s+(?:[ats][0-9]+,a2,e(?:8,mf4|16,mf2|32,m1|64,m2)|zero,a2,e64,m2),ta,ma} } } */
