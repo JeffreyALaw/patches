@@ -2,7 +2,7 @@ diff --git a/gcc/config/riscv/zicond.md b/gcc/config/riscv/zicond.md
 index cd0b5ac77fc..268b4d08aa8 100644
 --- a/gcc/config/riscv/zicond.md
 +++ b/gcc/config/riscv/zicond.md
-@@ -625,3 +625,29 @@
+@@ -625,3 +625,28 @@
  				      (const_int 0)))
     (set (match_dup 0) (ior:X (match_dup 4) (match_dup 3)))])
  
@@ -29,7 +29,6 @@ index cd0b5ac77fc..268b4d08aa8 100644
 +				       (const_int 0)))
 +   (set (match_dup 0) (sign_extend:DI (plus:SI (match_dup 5) (match_dup 3))))]
 +  {
-+    operands[1] = gen_lowpart (DImode, operands[1]);
 +    operands[5] = gen_lowpart (SImode, operands[4]);
 +  })
 diff --git a/gcc/testsuite/gcc.target/riscv/pr127813-2.c b/gcc/testsuite/gcc.target/riscv/pr127813-2.c
