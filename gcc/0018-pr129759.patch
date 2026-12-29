@@ -1,8 +1,8 @@
 diff --git a/gcc/config/riscv/riscv.cc b/gcc/config/riscv/riscv.cc
-index bcf6fbe9a86..3a64918d385 100644
+index 886ebdbc097..b670193a421 100644
 --- a/gcc/config/riscv/riscv.cc
 +++ b/gcc/config/riscv/riscv.cc
-@@ -6135,6 +6135,50 @@ riscv_emit_int_order_test (enum rtx_code code, bool *invert_ptr,
+@@ -6135,6 +6135,87 @@ riscv_emit_int_order_test (enum rtx_code code, bool *invert_ptr,
       If not, try doing the same for the inverse operation.  If that also
       fails, force CMP1 into a register and try again.  */
    mode = GET_MODE (cmp0);
@@ -12,12 +12,12 @@ index bcf6fbe9a86..3a64918d385 100644
 +     fall through to inverting to LE/LEU when inversion strictly reduces
 +     the instruction count:
 +       - If CMP1 fits in sle_operand/sleu_operand (so LE/LEU is a single
-+         slti/sltiu): wins when INVERT_PTR != 0 (1 insn) or when
-+         cost(CMP1) > 1 (e.g. -2049 -> slti/sltiu -2048 + xori = 2 vs 3).
++	 slti/sltiu): wins when INVERT_PTR != 0 (1 insn) or when
++	 cost(CMP1) > 1 (e.g. -2049 -> slti/sltiu -2048 + xori = 2 vs 3).
 +       - Otherwise LE/LEU loads CMP1+1 into a register: wins only when
-+         cost(CMP1) > cost(CMP1+1) (if INVERT_PTR != 0) or
-+         cost(CMP1) > cost(CMP1+1) + 1 (if INVERT_PTR == 0, accounting for
-+         the extra xori).  */
++	 cost(CMP1) > cost(CMP1+1) (if INVERT_PTR != 0) or
++	 cost(CMP1) > cost(CMP1+1) + 1 (if INVERT_PTR == 0, accounting for
++	 the extra xori).  */
 +  if ((code == GT || code == GTU)
 +      && CONST_INT_P (cmp1)
 +      && cmp1 != const0_rtx)
@@ -49,29 +49,244 @@ index bcf6fbe9a86..3a64918d385 100644
 +	  return;
 +	}
 +    }
++  /* Symmetrically, for LE/LEU with a constant that does not fit in
++     sle_operand/sleu_operand, riscv_canonicalize_int_order_test would
++     load CMP1+1 into a register.  Prefer inverting to GT/GTU with CMP1
++     when that strictly reduces the instruction count.  */
++  else if ((code == LE || code == LEU)
++	   && CONST_INT_P (cmp1)
++	   && !riscv_int_order_operand_ok_p (code, cmp1))
++    {
++      HOST_WIDE_INT plus_one
++	= trunc_int_for_mode (UINTVAL (cmp1) + 1, mode);
++      bool valid = (code == LE ? INTVAL (cmp1) < plus_one : plus_one != 0);
++      if (valid)
++	{
++	  int cost = riscv_integer_cost (INTVAL (cmp1), true);
++	  int cost_p1 = riscv_integer_cost (plus_one, true);
++	  bool prefer_invert = (invert_ptr != 0
++				? cost_p1 > cost
++				: cost_p1 > cost + 1);
++	  if (prefer_invert)
++	    {
++	      enum rtx_code inv_code = reverse_condition (code);
++	      cmp1 = force_reg (mode, cmp1);
++	      if (invert_ptr != 0)
++		{
++		  *invert_ptr = !*invert_ptr;
++		  riscv_emit_binary (inv_code, target, cmp0, cmp1);
++		}
++	      else
++		{
++		  rtx inv_target = riscv_force_binary (word_mode,
++						       inv_code, cmp0, cmp1);
++		  riscv_emit_binary (EQ, target, inv_target, const0_rtx);
++		}
++	      return;
++	    }
++	}
++    }
 +
    if (riscv_canonicalize_int_order_test (&code, &cmp1, mode))
      riscv_emit_binary (code, target, cmp0, cmp1);
    else
-@@ -6424,7 +6468,10 @@ riscv_expand_int_scc (rtx target, enum rtx_code code, rtx op0, rtx op1, bool *in
+@@ -6424,7 +6505,15 @@ riscv_expand_int_scc (rtx target, enum rtx_code code, rtx op0, rtx op1, bool *in
    else
      t = target;
  
 -  if (code == EQ || code == NE)
-+  /* Special case for NE testing with -1.  */
++  /* Special case for NE/EQ testing with -1.  */
 +  if (code == NE && op1 == constm1_rtx)
 +    riscv_emit_binary (LTU, t, op0, op1);
++  else if (code == EQ && op1 == constm1_rtx && invert_ptr != nullptr)
++    {
++      *invert_ptr = !*invert_ptr;
++      riscv_emit_binary (LTU, t, op0, op1);
++    }
 +  else if (code == EQ || code == NE)
      {
        rtx zie = riscv_zero_if_equal (op0, op1);
        riscv_emit_binary (code, t, zie, const0_rtx);
+@@ -6519,11 +6608,12 @@ riscv_target_conditional_move (rtx dest, rtx op0, rtx op1, rtx_code code,
+ 	}
+       else
+ 	{
++	  bool invert = false;
+ 	  target = gen_reg_rtx (GET_MODE (op0));
+-	  riscv_emit_int_order_test (code, 0, target, op0, op1);
++	  riscv_emit_int_order_test (code, &invert, target, op0, op1);
+ 	  op0 = target;
+ 	  op1 = const0_rtx;
+-	  code = NE;
++	  code = invert ? EQ : NE;
+ 	}
+       riscv_emit_int_compare (&code, &op0, &op1);
+       rtx cond = gen_rtx_fmt_ee (code, GET_MODE (op0), op0, op1);
+@@ -6658,19 +6748,11 @@ riscv_expand_conditional_move (rtx dest, rtx op, rtx cons, rtx alt)
+       if ((!TARGET_SFB_ALU && !equality_operator (op, VOIDmode))
+ 	  || !INTEGRAL_MODE_P (mode0))
+ 	{
+-	  bool *invert_ptr = nullptr;
+-
+-	  /* If riscv_expand_int_scc inverts the condition, then it will
+-	     flip the value of INVERT.  We need to know where so that
+-	     we can adjust it for our needs.  */
+-	  if (code == LE || code == LEU || code == GE || code == GEU)
+-	    invert_ptr = &invert;
+-
+ 	  /* Emit an SCC-like instruction into a temporary so that we can
+ 	     use an EQ/NE comparison.  We can support both FP and integer
+ 	     conditional moves.  */
+ 	  if (INTEGRAL_MODE_P (mode0))
+-	    riscv_expand_int_scc (tmp, code, op0, op1, invert_ptr);
++	    riscv_expand_int_scc (tmp, code, op0, op1, &invert);
+ 	  else if (FLOAT_MODE_P (mode0)
+ 		   && fp_scc_comparison (op, GET_MODE (op)))
+ 	    riscv_expand_float_scc (tmp, code, op0, op1, &invert);
+diff --git a/gcc/testsuite/gcc.target/riscv/pr129759-2.c b/gcc/testsuite/gcc.target/riscv/pr129759-2.c
+new file mode 100644
+index 00000000000..7cc13ddc53a
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/riscv/pr129759-2.c
+@@ -0,0 +1,82 @@
++/* { dg-do compile { target { rv64 } } } */
++/* { dg-options "-O2 -march=rv64gc -mabi=lp64d -mmovcc" } */
++/* { dg-skip-if "" { *-*-* } { "-O0" "-O1" "-O3" "-Os" "-Oz" "-Og" "-g" "-flto" } } */
++/* { dg-final { check-function-bodies "**" "" } } */
++
++/*
++** mul_gt_10:
++**	slti	a0,a0,11
++**	addi	a0,a0,-1
++**	and	a0,a0,a1
++**	ret
++*/
++long
++mul_gt_10 (long x, long a)
++{
++  return (x > 10) * a;
++}
++
++/*
++** mul_gtu_10:
++**	sltiu	a0,a0,11
++**	addi	a0,a0,-1
++**	and	a0,a0,a1
++**	ret
++*/
++long
++mul_gtu_10 (unsigned long x, long a)
++{
++  return (x > 10UL) * a;
++}
++
++/*
++** mul_gt_10_il:
++**	slti	a0,a0,11
++**	addi	a0,a0,-1
++**	and	a0,a0,a1
++**	ret
++*/
++long
++mul_gt_10_il (int x, long a)
++{
++  return (x > 10) * a;
++}
++
++/*
++** mul_gtu_10_il:
++**	sltiu	a0,a0,11
++**	addi	a0,a0,-1
++**	and	a0,a0,a1
++**	ret
++*/
++long
++mul_gtu_10_il (unsigned int x, long a)
++{
++  return (x > 10U) * a;
++}
++
++/*
++** movcc_eq_m1:
++**	sltiu	a0,a0,-1
++**	addi	a0,a0,-1
++**	and	a0,a0,a1
++**	ret
++*/
++long
++movcc_eq_m1 (long x, long a)
++{
++  return (x == -1) * a;
++}
++
++/*
++** movcc_ne_m1:
++**	sltiu	a0,a0,-1
++**	neg	a0,a0
++**	and	a0,a0,a1
++**	ret
++*/
++long
++movcc_ne_m1 (long x, long a)
++{
++  return (x != -1) * a;
++}
+diff --git a/gcc/testsuite/gcc.target/riscv/pr129759-3.c b/gcc/testsuite/gcc.target/riscv/pr129759-3.c
+new file mode 100644
+index 00000000000..1a5a967fb40
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/riscv/pr129759-3.c
+@@ -0,0 +1,43 @@
++/* { dg-do compile { target { rv64 } } } */
++/* { dg-options "-O2 -march=rv64gc_zicond -mabi=lp64d" } */
++/* { dg-skip-if "" { *-*-* } { "-O0" "-O1" "-O3" "-Os" "-Oz" "-Og" "-g" "-flto" } } */
++/* { dg-final { check-function-bodies "**" "" } } */
++
++/*
++** mul_leu_lui:
++**	li	([at][0-9]+),-65536
++**	sgtu	a0,a0,\1
++**	czero\.nez	a0,a1,a0
++**	ret
++*/
++long
++mul_leu_lui (unsigned int i, long a)
++{
++  return (i <= 0xffff0000U) * a;
++}
++
++/*
++** mul_le_4096:
++**	li	([at][0-9]+),4096
++**	sgt	a0,a0,\1
++**	czero\.nez	a0,a1,a0
++**	ret
++*/
++long
++mul_le_4096 (int i, long a)
++{
++  return (i <= 4096) * a;
++}
++
++/*
++** mul_le_2047:
++**	li	([at][0-9]+),2047
++**	sgt	a0,a0,\1
++**	czero\.nez	a0,a1,a0
++**	ret
++*/
++long
++mul_le_2047 (int i, long a)
++{
++  return (i <= 2047) * a;
++}
 diff --git a/gcc/testsuite/gcc.target/riscv/pr129759.c b/gcc/testsuite/gcc.target/riscv/pr129759.c
 new file mode 100644
-index 00000000000..2516ce452f5
+index 00000000000..07f4367b79e
 --- /dev/null
 +++ b/gcc/testsuite/gcc.target/riscv/pr129759.c
 @@ -0,0 +1,525 @@
-+/* { dg-do compile { target { riscv64*-*-* } } } */
++/* { dg-do compile { target { rv64 } } } */
 +/* { dg-options "-O2 -march=rv64gcbv_zicond -mabi=lp64d" } */
 +/* { dg-skip-if "" { *-*-* } { "-O0" "-O1" "-O3" "-Os" "-Oz" "-Og" "-g" "-flto" } } */
 +/* { dg-final { check-function-bodies "**" "" } } */
