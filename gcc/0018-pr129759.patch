@@ -88,9 +88,9 @@ index 886ebdbc097..3955e2c6b89 100644
  
 -  if (code == EQ || code == NE)
 +  /* Special case for NE/EQ testing with -1.  */
-+  if (code == NE && op1 == constm1_rtx && invert_ptr)
++  if (code == NE && op1 == constm1_rtx)
 +    riscv_emit_binary (LTU, t, op0, op1);
-+  else if (code == EQ && op1 == constm1_rtx)
++  else if (code == EQ && op1 == constm1_rtx && invert_ptr)
 +    {
 +      *invert_ptr = !*invert_ptr;
 +      riscv_emit_binary (LTU, t, op0, op1);
