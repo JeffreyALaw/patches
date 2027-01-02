@@ -1,8 +1,8 @@
 diff --git a/gcc/config/riscv/riscv.cc b/gcc/config/riscv/riscv.cc
-index 886ebdbc097..3955e2c6b89 100644
+index 606d4a27ed3..03c2552a245 100644
 --- a/gcc/config/riscv/riscv.cc
 +++ b/gcc/config/riscv/riscv.cc
-@@ -6135,6 +6135,79 @@ riscv_emit_int_order_test (enum rtx_code code, bool *invert_ptr,
+@@ -6140,6 +6140,79 @@ riscv_emit_int_order_test (enum rtx_code code, bool *invert_ptr,
       If not, try doing the same for the inverse operation.  If that also
       fails, force CMP1 into a register and try again.  */
    mode = GET_MODE (cmp0);
@@ -82,7 +82,7 @@ index 886ebdbc097..3955e2c6b89 100644
    if (riscv_canonicalize_int_order_test (&code, &cmp1, mode))
      riscv_emit_binary (code, target, cmp0, cmp1);
    else
-@@ -6424,7 +6497,15 @@ riscv_expand_int_scc (rtx target, enum rtx_code code, rtx op0, rtx op1, bool *in
+@@ -6429,7 +6502,15 @@ riscv_expand_int_scc (rtx target, enum rtx_code code, rtx op0, rtx op1, bool *in
    else
      t = target;
  
@@ -99,7 +99,7 @@ index 886ebdbc097..3955e2c6b89 100644
      {
        rtx zie = riscv_zero_if_equal (op0, op1);
        riscv_emit_binary (code, t, zie, const0_rtx);
-@@ -6519,11 +6600,12 @@ riscv_target_conditional_move (rtx dest, rtx op0, rtx op1, rtx_code code,
+@@ -6524,11 +6605,12 @@ riscv_target_conditional_move (rtx dest, rtx op0, rtx op1, rtx_code code,
  	}
        else
  	{
@@ -114,7 +114,7 @@ index 886ebdbc097..3955e2c6b89 100644
  	}
        riscv_emit_int_compare (&code, &op0, &op1);
        rtx cond = gen_rtx_fmt_ee (code, GET_MODE (op0), op0, op1);
-@@ -6658,19 +6740,11 @@ riscv_expand_conditional_move (rtx dest, rtx op, rtx cons, rtx alt)
+@@ -6663,19 +6745,11 @@ riscv_expand_conditional_move (rtx dest, rtx op, rtx cons, rtx alt)
        if ((!TARGET_SFB_ALU && !equality_operator (op, VOIDmode))
  	  || !INTEGRAL_MODE_P (mode0))
  	{
@@ -137,12 +137,12 @@ index 886ebdbc097..3955e2c6b89 100644
  	    riscv_expand_float_scc (tmp, code, op0, op1, &invert);
 diff --git a/gcc/testsuite/gcc.target/riscv/pr129759-2.c b/gcc/testsuite/gcc.target/riscv/pr129759-2.c
 new file mode 100644
-index 00000000000..6152dbd16ab
+index 00000000000..2e09b6793ff
 --- /dev/null
 +++ b/gcc/testsuite/gcc.target/riscv/pr129759-2.c
 @@ -0,0 +1,82 @@
 +/* { dg-do compile { target { rv64 } } } */
-+/* { dg-options "-O2 -march=rv64gc -mabi=lp64d -mmovcc" } */
++/* { dg-options "-O2 -march=rv64gc -mabi=lp64d -mmovcc -mtune=rocket" } */
 +/* { dg-skip-if "" { *-*-* } { "-O0" "-O1" "-O3" "-Os" "-Oz" "-Og" "-g" "-flto" } } */
 +/* { dg-final { check-function-bodies "**" "" } } */
 +
@@ -225,12 +225,12 @@ index 00000000000..6152dbd16ab
 +}
 diff --git a/gcc/testsuite/gcc.target/riscv/pr129759-3.c b/gcc/testsuite/gcc.target/riscv/pr129759-3.c
 new file mode 100644
-index 00000000000..1ee57845c49
+index 00000000000..b4384a0c051
 --- /dev/null
 +++ b/gcc/testsuite/gcc.target/riscv/pr129759-3.c
 @@ -0,0 +1,43 @@
 +/* { dg-do compile { target { rv64 } } } */
-+/* { dg-options "-O2 -march=rv64gc_zicond -mabi=lp64d" } */
++/* { dg-options "-O2 -march=rv64gc_zicond -mabi=lp64d -mtune=rocket" } */
 +/* { dg-skip-if "" { *-*-* } { "-O0" "-O1" "-O3" "-Os" "-Oz" "-Og" "-g" "-flto" } } */
 +/* { dg-final { check-function-bodies "**" "" } } */
 +
@@ -274,12 +274,12 @@ index 00000000000..1ee57845c49
 +}
 diff --git a/gcc/testsuite/gcc.target/riscv/pr129759.c b/gcc/testsuite/gcc.target/riscv/pr129759.c
 new file mode 100644
-index 00000000000..07f4367b79e
+index 00000000000..8ece9ea5712
 --- /dev/null
 +++ b/gcc/testsuite/gcc.target/riscv/pr129759.c
 @@ -0,0 +1,525 @@
 +/* { dg-do compile { target { rv64 } } } */
-+/* { dg-options "-O2 -march=rv64gcbv_zicond -mabi=lp64d" } */
++/* { dg-options "-O2 -march=rv64gcbv_zicond -mabi=lp64d -mtune=rocket" } */
 +/* { dg-skip-if "" { *-*-* } { "-O0" "-O1" "-O3" "-Os" "-Oz" "-Og" "-g" "-flto" } } */
 +/* { dg-final { check-function-bodies "**" "" } } */
 +
